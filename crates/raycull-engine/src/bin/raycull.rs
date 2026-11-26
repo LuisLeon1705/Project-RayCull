@@ -1,0 +1,292 @@
+//! CLI del motor.
+//!   raycull plan [--ctx=262144] [--flows=1]       presupuesto de VRAM/RAM y cota de tokens/s por preset
+//!   raycull load [--model=DIR]                     carga los pesos a VRAM y valida los nombres de tensores
+//!   raycull generate --ref=results/ref_N.json [--dense=1|--preset=P] [--mode=graph|eager|legacy] [--tier=1]
+//!   raycull tiercheck --ref=results/ref_N.json    sparse-all todo en VRAM frente a dos niveles (mismos tokens)
+//!   raycull bench [--ctx=a,b] [--configs=densa,sparse-all,tier] [--modes=legacy,graph] [--hot=32768]
+use raycull_cuda::{Gpu, Result};
+use raycull_engine::model::{Qwen2, TokIndexGpu};
+use raycull_engine::tier::TierCfg;
+use raycull_engine::{config::ModelConfig, plan, weights, EngineConfig, Preset, QWEN05_MEMORY_LAYERS};
+use std::path::PathBuf;
+
+fn arg(args: &[String], key: &str) -> Option<String> {
+    args.iter().find_map(|a| a.strip_prefix(&format!("--{key}=")).map(|s| s.to_string()))
+}
+
+fn default_model() -> PathBuf {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    PathBuf::from(home).join(".cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B/snapshots/060db6499f32faf8b98477b0a26969ef7d8b9987")
+}
+
+fn tier_cfg(args: &[String]) -> TierCfg {
+    let d = TierCfg::default();
+    TierCfg {
+        hot_tokens: arg(args, "hot").and_then(|v| v.parse().ok()).unwrap_or(d.hot_tokens),
+        promote_max: arg(args, "promote").and_then(|v| v.parse().ok()).unwrap_or(d.promote_max),
+        threads: arg(args, "threads").and_then(|v| v.parse().ok()).unwrap_or(d.threads),
+    }
+}
+
+fn index_path(args: &[String]) -> PathBuf {
+    arg(args, "index").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("models/raycull_tokidx_qwen05_all24_d16.safetensors"))
+}
+
+/// Imprime aciertos de la caché caliente y coste de la CPU desde la última instantánea.
+fn tier_report(q: &Qwen2, before: [u64; 7]) -> String {
+    let Some(t) = &q.tier else { return String::new() };
+    let a = t.stats.snapshot();
+    let d: Vec<u64> = (0..7).map(|i| a[i] - before[i]).collect();
+    let sel = (d[0] + d[1]).max(1);
+    let nl = d[4].max(1) as f64;
+    format!("aciertos {:.1} % · fallos a CPU {:.0}/capa · promovidos {:.0}/capa · CPU {:.0} µs/capa (pedido+LRU {:.0}, atención {:.0})",
+        100.0 * d[0] as f64 / sel as f64, d[1] as f64 / nl, d[2] as f64 / nl, d[3] as f64 / 1e3 / nl, d[6] as f64 / 1e3 / nl, d[5] as f64 / 1e3 / nl)
+}
+
+fn gib(b: f64) -> f64 {
+    b / (1u64 << 30) as f64
+}
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("plan");
+    let model_dir = arg(&args, "model").map(PathBuf::from).unwrap_or_else(default_model);
+    let m = ModelConfig::load(&model_dir).unwrap_or_else(|_| ModelConfig::qwen25_05b());
+    match cmd {
+        "plan" => {
+            let flows: usize = arg(&args, "flows").and_then(|v| v.parse().ok()).unwrap_or(1);
+            let ctxs: Vec<usize> = match arg(&args, "ctx") {
+                Some(v) => vec![v.parse()?],
+                None => vec![16384, 65536, 131072, 262144, 1048576],
+            };
+            let wbytes = 988e6;
+            println!("Modelo: {} capas, {} cabezas KV × {} dims; {} flujo(s); estimación por ancho de banda (B1–B6)",
+                m.num_hidden_layers, m.num_key_value_heads, m.head_dim(), flows);
+            println!("{:<15} {:>8} {:>10} {:>10} {:>12} {:>10} {:>9}", "preset", "ctx", "VRAM GiB", "RAM GiB", "lectura/paso", "µs/paso", "tok/s");
+            for &ctx in &ctxs {
+                let d = plan::dense_reference(&m, wbytes, ctx, flows);
+                println!("{:<15} {:>8} {:>10.2} {:>10.2} {:>10.0}MB {:>10.0} {:>9.0}", "densa", ctx, gib(d.vram()), gib(d.ram()), d.step_bytes / 1e6, d.step_us, d.tokens_per_s());
+                for p in Preset::ALL {
+                    let c = EngineConfig::preset(p, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                    let r = plan::plan(&m, &c, wbytes, ctx, flows);
+                    println!("{:<15} {:>8} {:>10.2} {:>10.2} {:>10.0}MB {:>10.0} {:>9.0}", p.name(), ctx, gib(r.vram()), gib(r.ram()), r.step_bytes / 1e6, r.step_us, r.tokens_per_s());
+                }
+            }
+            println!("\nValidación de presets (índices entrenados hoy: capas {QWEN05_MEMORY_LAYERS:?}):");
+            for p in Preset::ALL {
+                let c = EngineConfig::preset(p, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                let (err, warn) = c.validate(&m, false, &QWEN05_MEMORY_LAYERS);
+                let estado = if !err.is_empty() { format!("BLOQUEADO: {}", err.join("; ")) } else if !warn.is_empty() { format!("{} avisos (p.ej. {})", warn.len(), warn[0]) } else { "listo".into() };
+                println!("  {:<15} {estado}", p.name());
+            }
+        }
+        "load" => {
+            let gpu = Gpu::new(0)?;
+            let (free0, total) = gpu.mem_info()?;
+            let t = std::time::Instant::now();
+            let w = weights::Weights::load(&gpu, &model_dir.join("model.safetensors"))?;
+            let dt = t.elapsed().as_secs_f64();
+            let (free1, _) = gpu.mem_info()?;
+            let missing: Vec<String> = weights::qwen2_expected(m.num_hidden_layers, m.tie_word_embeddings)
+                .into_iter()
+                .filter(|n| w.get(n).is_none())
+                .collect();
+            println!("{} tensores, {:.2} GiB en {:.2} s; VRAM usada {:.2} GiB (libre {:.2}/{:.2} GiB)",
+                w.tensors.len(), gib(w.bytes as f64), dt, gib((free0 - free1) as f64), gib(free1 as f64), gib(total as f64));
+            let dtype = w.get("model.embed_tokens.weight").map(|t| format!("{:?}", t.dtype)).unwrap_or_default();
+            println!("tipo de los pesos: {dtype}; tensores esperados que faltan: {}", if missing.is_empty() { "ninguno".into() } else { missing.join(", ") });
+        }
+        "generate" => {
+            // Valida el forward frente a una referencia de PyTorch (py/ref_dump.py) y mide el decode.
+            let refp = arg(&args, "ref").ok_or("falta --ref=results/ref_N.json")?;
+            let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&refp)?)?;
+            let ids: Vec<u32> = r["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+            let want: Vec<u32> = r["gen"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+            let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::RetrofitMem3);
+            let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            if arg(&args, "dense").is_some() {
+                ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
+            }
+            let gpu = Gpu::new(0)?;
+            let (free0, _) = gpu.mem_info()?;
+            let nmax = (ids.len() + 64).div_ceil(64) * 64;
+            if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
+            let keep = ecfg.keep;
+            let mode = arg(&args, "mode").unwrap_or_else(|| "graph".into());
+            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, 512)?;
+            q.use_graph = mode == "graph";
+            if arg(&args, "dense").is_none() {
+                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 512, keep)?);
+            }
+            let (free1, _) = gpu.mem_info()?;
+            let t0 = std::time::Instant::now();
+            let mut next = q.prefill(&ids)?;
+            let t_pre = t0.elapsed().as_secs_f64();
+            let logits = q.read_logits()?;
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+            let top: Vec<(usize, f32)> = idx[..5].iter().map(|&i| (i, logits[i])).collect();
+            let rtop: Vec<(u64, f64)> = r["top5"].as_array().unwrap().iter().map(|x| (x[0].as_u64().unwrap(), x[1].as_f64().unwrap())).collect();
+            let tiered = arg(&args, "tier").is_some();
+            if tiered {
+                q.enable_tier(&gpu, tier_cfg(&args), Some(ids.len()))?;
+            }
+            let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
+            let mut got = vec![next];
+            let t1 = std::time::Instant::now();
+            for i in 0..want.len() - 1 {
+                next = if mode == "legacy" && !tiered { q.forward(&[next], ids.len() + i)? } else { q.step(next, ids.len() + i)? };
+                got.push(next);
+            }
+            let t_dec = t1.elapsed().as_secs_f64();
+            if tiered {
+                println!("dos niveles: {}", tier_report(&q, st0));
+            }
+            let same = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+            println!("{} tokens de prompt · VRAM del modelo + caché {:.2} GiB · prefill {:.2} s ({:.0} tok/s) · decode {:.1} tok/s",
+                ids.len(), gib((free0 - free1) as f64), t_pre, ids.len() as f64 / t_pre, (want.len() - 1) as f64 / t_dec);
+            println!("top-5 Rust   : {:?}", top.iter().map(|(i, v)| format!("{i}:{v:.3}")).collect::<Vec<_>>());
+            println!("top-5 PyTorch: {:?}", rtop.iter().map(|(i, v)| format!("{i}:{v:.3}")).collect::<Vec<_>>());
+            println!("tokens voraces coincidentes con PyTorch: {same}/{} (respuesta esperada {}) · tokens atendidos en capas Memory: {:.1} %",
+                want.len(), r["answer"], 100.0 * q.last_attended);
+            if arg(&args, "print").is_some() {
+                println!("tokens: {got:?}");
+            }
+        }
+        "tiercheck" => {
+            // Mismos tokens (continuación de PyTorch, forzada) en sparse-all todo en VRAM y en dos niveles:
+            // coincidencia del argmax y diferencia de logits paso a paso.
+            let refp = arg(&args, "ref").ok_or("falta --ref=results/ref_N.json")?;
+            let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&refp)?)?;
+            let ids: Vec<u32> = r["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+            let want: Vec<u32> = r["gen"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+            let gpu = Gpu::new(0)?;
+            let nmax = (ids.len() + 64).div_ceil(64) * 64;
+            let mut runs: Vec<(Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
+            for tiered in [false, true] {
+                let mut ecfg = EngineConfig::preset(Preset::SparseAll, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
+                let keep = ecfg.keep;
+                let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, 512)?;
+                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 512, keep)?);
+                let first = q.prefill(&ids)?;
+                if tiered {
+                    q.enable_tier(&gpu, tier_cfg(&args), Some(ids.len()))?;
+                }
+                let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
+                let (mut toks, mut logits) = (vec![first], Vec::new());
+                for i in 0..want.len() - 1 {
+                    toks.push(q.step(want[i], ids.len() + i)?);
+                    logits.push(q.read_logits()?);
+                }
+                if tiered {
+                    println!("dos niveles: {}", tier_report(&q, st0));
+                }
+                runs.push((toks, logits));
+            }
+            let (a, b) = (&runs[0], &runs[1]);
+            let same = a.0.iter().zip(&b.0).filter(|(x, y)| x == y).count();
+            let mut maxd = 0f32;
+            let mut maxtop = 0f32;
+            let (mut kl, mut dnll) = (0f64, 0f64);
+            let lsm = |l: &[f32]| -> Vec<f64> {
+                let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let z = l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
+                l.iter().map(|&x| x as f64 - z).collect()
+            };
+            for (i, (la, lb)) in a.1.iter().zip(&b.1).enumerate() {
+                let d = la.iter().zip(lb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                maxd = maxd.max(d);
+                let ia = la.iter().enumerate().max_by(|x, y| x.1.partial_cmp(y.1).unwrap()).unwrap().0;
+                maxtop = maxtop.max((la[ia] - lb[ia]).abs());
+                let (pa, pb) = (lsm(la), lsm(lb));
+                kl += pa.iter().zip(&pb).map(|(x, y)| x.exp() * (x - y)).sum::<f64>();
+                let next = want[i + 1] as usize;
+                dnll += pa[next] - pb[next];
+            }
+            let n = a.1.len() as f64;
+            println!("{} tokens de prompt · argmax igual en {same}/{} pasos (continuación forzada) · |Δlogit| máx {maxd:.3} (en el top-1: {maxtop:.3})",
+                ids.len(), a.0.len());
+            println!("KL(VRAM‖dos niveles) media {:.5} nats · ΔNLL del token de referencia {:+.4} nats/token", kl / n, dnll / n);
+            println!("todo en VRAM : {:?}", a.0);
+            println!("dos niveles  : {:?}", b.0);
+        }
+        "bench" => {
+            // Velocidad de decode a contexto largo con KV sintético (sin prefill).
+            //   configs: densa | retrofit-mem3 | sparse-all | tier (sparse-all con KV en dos niveles)
+            //   modes:   legacy (forward kernel a kernel, E2) | eager (paso estático sin grafo) | graph (E4)
+            let ctxs: Vec<usize> = match arg(&args, "ctx") {
+                Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(),
+                None => vec![16384, 131072, 262144],
+            };
+            let configs: Vec<String> = arg(&args, "configs").unwrap_or_else(|| "densa,sparse-all".into()).split(',').map(String::from).collect();
+            let modes: Vec<String> = arg(&args, "modes").unwrap_or_else(|| "legacy,graph".into()).split(',').map(String::from).collect();
+            let steps: usize = arg(&args, "steps").and_then(|v| v.parse().ok()).unwrap_or(32);
+            let warm: usize = arg(&args, "warm").and_then(|v| v.parse().ok()).unwrap_or(8);
+            let gpu = Gpu::new(0)?;
+            println!("{:<15} {:<7} {:>8} {:>9} {:>9} {:>9} {:>8}  {}", "configuración", "modo", "ctx", "tok/s", "ms/paso", "VRAM GiB", "RAM GiB", "nivel en RAM");
+            for &ctx in &ctxs {
+                for name in &configs {
+                    for mode in &modes {
+                        let tiered = name == "tier";
+                        if tiered && mode == "legacy" {
+                            continue;
+                        }
+                        let pname = if tiered { "sparse-all" } else { name.as_str() };
+                        let mut ecfg = EngineConfig::preset(Preset::parse(pname).unwrap_or(Preset::RetrofitMem3), m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                        if name == "densa" {
+                            ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
+                        }
+                        let nmax = (ctx + warm + steps + 64).div_ceil(64) * 64;
+                        let (free0, _) = gpu.mem_info()?;
+                        let keep = ecfg.keep;
+                        let mut q = match Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 64, !tiered) {
+                            Ok(q) => q,
+                            Err(e) => {
+                                println!("{name:<15} {mode:<7} {ctx:>8}  no cabe: {e}");
+                                continue;
+                            }
+                        };
+                        q.use_graph = mode == "graph";
+                        if name != "densa" {
+                            q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 64, keep)?);
+                        }
+                        if tiered {
+                            if let Err(e) = q.enable_tier(&gpu, tier_cfg(&args), None) {
+                                println!("{name:<15} {mode:<7} {ctx:>8}  no cabe: {e}");
+                                continue;
+                            }
+                        }
+                        q.fill_synthetic(&gpu)?;
+                        let (free1, _) = gpu.mem_info()?;
+                        let ram = q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0);
+                        let mut t = 1234u32;
+                        let run = |q: &mut Qwen2, pos: usize, t: u32| -> raycull_cuda::Result<u32> {
+                            if mode == "legacy" { q.forward(&[t % 50000 + 100], pos) } else { q.step(t % 50000 + 100, pos) }
+                        };
+                        for i in 0..warm {
+                            t = run(&mut q, ctx + i, t)?;
+                        }
+                        let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
+                        let t0 = std::time::Instant::now();
+                        for i in 0..steps {
+                            t = run(&mut q, ctx + warm + i, t)?;
+                        }
+                        let dt = t0.elapsed().as_secs_f64() / steps as f64;
+                        println!("{name:<15} {mode:<7} {ctx:>8} {:>9.1} {:>9.2} {:>9.2} {:>8.2}  {}", 1.0 / dt, dt * 1e3,
+                            gib((free0 - free1) as f64), gib(ram), tier_report(&q, st0));
+                    }
+                }
+            }
+        }
+        other => return Err(format!("subcomando desconocido: {other}").into()),
+    }
+    Ok(())
+}

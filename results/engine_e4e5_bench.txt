@@ -1,0 +1,21 @@
+configuración   modo         ctx     tok/s   ms/paso  VRAM GiB  RAM GiB  nivel en RAM
+densa           legacy     16384     197.3      5.07      1.24     0.00  
+densa           graph      16384     228.7      4.37      1.24     0.00  
+sparse-all      legacy     16384     165.5      6.04      1.28     0.00  
+sparse-all      graph      16384     227.6      4.39      1.28     0.00  
+tier            graph      16384     204.2      4.90      1.86     0.10  aciertos 90.8 % · fallos a CPU 9/capa · promovidos 9/capa · CPU 6 µs/capa (pedido+LRU 2, atención 3)
+densa           legacy    131072      85.5     11.70      2.55     0.00  
+densa           graph     131072      94.2     10.61      2.55     0.00  
+sparse-all      legacy    131072      86.1     11.61      2.65     0.00  
+sparse-all      graph     131072     207.0      4.83      2.65     0.00  
+tier            graph     131072     178.3      5.61      1.92     0.80  aciertos 88.5 % · fallos a CPU 93/capa · promovidos 93/capa · CPU 22 µs/capa (pedido+LRU 6, atención 15)
+densa           legacy    262144      51.5     19.43      4.06     0.00  
+densa           graph     262144      56.4     17.73      4.06     0.00  
+sparse-all      legacy    262144      87.9     11.38      4.21     0.00  
+sparse-all      graph     262144     181.7      5.50      4.21     0.00  
+tier            graph     262144     124.6      8.02      1.98     1.59  aciertos 72.7 % · fallos a CPU 445/capa · promovidos 364/capa · CPU 83 µs/capa (pedido+LRU 19, atención 63)
+densa           legacy    524288      17.2     58.12      6.94     0.00  
+densa           graph     524288      26.2     38.11      6.94     0.00  
+sparse-all      legacy    524288      83.7     11.95      6.94     0.00  
+sparse-all      graph     524288     141.9      7.05      6.94     0.00  
+tier            graph     524288      69.6     14.36      2.11     3.19  aciertos 43.6 % · fallos a CPU 1843/capa · promovidos 512/capa · CPU 281 µs/capa (pedido+LRU 32, atención 248)

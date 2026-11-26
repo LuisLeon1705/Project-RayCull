@@ -1,0 +1,10 @@
+[package]
+name = "raycull-bench"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+raycull-cuda = { path = "../raycull-cuda" }
+half.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Memory", "Win32_Security"] }

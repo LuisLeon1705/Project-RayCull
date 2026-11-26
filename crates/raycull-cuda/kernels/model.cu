@@ -1,0 +1,462 @@
+// Forward de Qwen2 (Qwen2.5-0.5B: H=896, 14 cabezas de consulta, 2 KV, D=64, G=7).
+// Flujo residual en fp32; entradas de GEMM en bf16 (cuBLAS, acumulación fp32); caché KV en bf16.
+#include "common.cuh"
+#include "step.cuh"
+#include <cuda_bf16.h>
+
+#define D 64
+#define NQ 14
+#define NKV 2
+#define G 7
+typedef __nv_bfloat16 bf16;
+
+// ---------------------------------------------------------------- embedding / normas / activaciones
+extern "C" __global__ void embed_gather(const int* __restrict__ ids, const bf16* __restrict__ emb, float* __restrict__ x, int H) {
+    const int r = blockIdx.x;
+    const bf16* e = emb + (size_t)ids[r] * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) x[(size_t)r * H + i] = __bfloat162float(e[i]);
+}
+
+// out = bf16(bf16(x·rsqrt(mean(x²)+eps)) · w)   (mismo redondeo que la referencia de PyTorch)
+extern "C" __global__ void rmsnorm_bf16(const float* __restrict__ x, const bf16* __restrict__ w, bf16* __restrict__ out, int H, float eps) {
+    const int r = blockIdx.x;
+    const float* xr = x + (size_t)r * H;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) ss += xr[i] * xr[i];
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float rs = rsqrtf(red[0] / H + eps);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        const float n = __bfloat162float(__float2bfloat16(xr[i] * rs));
+        out[(size_t)r * H + i] = __float2bfloat16(n * __bfloat162float(w[i]));
+    }
+}
+
+// gu [rows, 2I] (gate | up) -> act bf16 [rows, I] = silu(g)·u
+extern "C" __global__ void silu_mul(const float* __restrict__ gu, bf16* __restrict__ act, int I, int rows) {
+    const size_t n = (size_t)rows * I;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i / I, c = i % I;
+        const float g = __bfloat162float(__float2bfloat16(gu[r * 2 * I + c]));
+        const float u = __bfloat162float(__float2bfloat16(gu[r * 2 * I + I + c]));
+        act[i] = __float2bfloat16((g / (1.f + __expf(-g))) * u);
+    }
+}
+
+extern "C" __global__ void f32_to_bf16(const float* __restrict__ x, bf16* __restrict__ y, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = __float2bfloat16(x[i]);
+}
+
+// argmax de un vector (un CTA de 1024 hilos)
+extern "C" __global__ void argmax_f32(const float* __restrict__ v, int n, int* __restrict__ out) {
+    float best = -FLT_MAX;
+    int bi = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (v[i] > best) { best = v[i]; bi = i; }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+    }
+    __shared__ float sb[32];
+    __shared__ int si[32];
+    if ((threadIdx.x & 31) == 0) { sb[threadIdx.x >> 5] = best; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int)(blockDim.x >> 5); ++w)
+            if (sb[w] > best || (sb[w] == best && si[w] < bi)) { best = sb[w]; bi = si[w]; }
+        *out = bi;
+    }
+}
+
+// ---------------------------------------------------------------- arena int8 (RAM, zero-copy)
+// Cuantiza un vector de 64 valores (un valor por hilo, CTA de 64 hilos) a int8 con escala absmax/127 y lo
+// escribe en la tesela de (pos, unidad u) del arena. `isv` = 0 para K, 1 para V.
+__device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos, float v, int isv) {
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float wm[2];
+    if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
+    __syncthreads();
+    const float sc = fmaxf(fmaxf(wm[0], wm[1]), 1e-8f) / 127.f;
+    uint8_t* t = arena + ((size_t)(pos >> 4) * nu + u) * TILE_BYTES;
+    const int tt = pos & 15;
+    // K traspuesta [canal][token]; V por filas [token][canal]
+    reinterpret_cast<int8_t*>(t)[isv ? 1024 + tt * D + threadIdx.x : threadIdx.x * 16 + tt] = (int8_t)rintf(v / sc);
+    if (threadIdx.x == 0) reinterpret_cast<float*>(t + 2048)[isv * 16 + tt] = sc;
+}
+
+// ---------------------------------------------------------------- QKV: sesgo + RoPE (+YaRN) + escritura en caché
+// qkv [C, (NQ+2·NKV)·D] f32 sin sesgo; bias bf16 [(NQ+2NKV)·D].
+// Salidas: q_rot f32 [NQ][C][D]; caché K/V bf16 [NKV][Nmax][D] (puntero de la capa) en posiciones start..;
+// opcionales (si no nulos): q_pre f32 [C][NQ][D], k_pre f32 [C][NKV][D] (para el índice por token).
+// Decode estático: si `dyn` no es nulo, start = dyn->pos. KV de dos niveles: si ring > 0 la caché es un
+// anillo (sumidero + ring) y la posición p va a ring_slot(p); si `arena` no es nulo, K (rotada) y V se
+// copian además en int8 al arena en RAM (unidades u0, u0+1 de nu).
+extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* __restrict__ bias, const float* __restrict__ inv_freq,
+                                    float att, int C, int start, int Nmax, float* __restrict__ q_rot, bf16* __restrict__ ck,
+                                    bf16* __restrict__ cv, float* __restrict__ q_pre, float* __restrict__ k_pre,
+                                    const StepDyn* __restrict__ dyn, int ring, int sink, uint8_t* __restrict__ arena, int nu, int u0) {
+    const int r = blockIdx.x, h = blockIdx.y, i = threadIdx.x;  // h: 0..13 q, 14..15 k, 16..17 v
+    if (dyn) start = dyn->pos;
+    const int col = h * D + i;
+    const float x = __bfloat162float(__float2bfloat16(qkv[(size_t)r * (NQ + 2 * NKV) * D + col] + __bfloat162float(bias[col])));
+    const int pos = start + r;
+    const int slot = ring > 0 ? ring_slot(pos, sink, ring) : pos;
+    if (h >= NQ + NKV) {  // V
+        const int hv = h - NQ - NKV;
+        cv[((size_t)hv * Nmax + slot) * D + i] = __float2bfloat16(x);
+        if (arena) arena_put(arena, nu, u0 + hv, pos, x, 1);
+        return;
+    }
+    __shared__ float sx[D];
+    sx[i] = x;
+    __syncthreads();
+    const float ang = (float)pos * inv_freq[i & 31];
+    const float c = cosf(ang) * att, s = sinf(ang) * att;
+    const float rot = i < 32 ? -sx[i + 32] : sx[i - 32];
+    const float y = x * c + rot * s;
+    if (h < NQ) {
+        q_rot[((size_t)h * C + r) * D + i] = y;
+        if (q_pre) q_pre[((size_t)r * NQ + h) * D + i] = x;
+    } else {
+        ck[((size_t)(h - NQ) * Nmax + slot) * D + i] = __float2bfloat16(y);
+        if (k_pre) k_pre[((size_t)r * NKV + (h - NQ)) * D + i] = x;
+        if (arena) arena_put(arena, nu, u0 + h - NQ, pos, y, 0);
+    }
+}
+
+// ---------------------------------------------------------------- atención de prefill (causal, fp32)
+// Un hilo por consulta (64 por CTA), teselas de 64 claves en shared. grid (ceil(C/64), NQ).
+// out: bf16 [C, NQ·D] (entrada de o_proj).
+extern "C" __global__ void __launch_bounds__(64)
+attn_prefill(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int C, int start, int Nmax,
+             bf16* __restrict__ out) {
+    const int h = blockIdx.y, g = h / G;
+    const int r = blockIdx.x * 64 + threadIdx.x;
+    const bool valid = r < C;
+    const int pos = start + (valid ? r : C - 1);
+    float q[D], acc[D];
+    const float sc = rsqrtf((float)D);
+#pragma unroll
+    for (int d = 0; d < D; ++d) { q[d] = valid ? q_rot[((size_t)h * C + r) * D + d] * sc : 0.f; acc[d] = 0.f; }
+    float m = -1e30f, l = 0.f;
+    __shared__ float sk[64][D + 1], sv[64][D + 1];
+    const int last = start + min(C, (int)(blockIdx.x + 1) * 64) - 1;  // posición máxima del CTA
+    const bf16* kb = ck + (size_t)g * Nmax * D;
+    const bf16* vb = cv + (size_t)g * Nmax * D;
+    for (int t0 = 0; t0 <= last; t0 += 64) {
+        const int tr = t0 + threadIdx.x;
+        if (tr <= last) {
+            for (int d = 0; d < D; ++d) { sk[threadIdx.x][d] = __bfloat162float(kb[(size_t)tr * D + d]); sv[threadIdx.x][d] = __bfloat162float(vb[(size_t)tr * D + d]); }
+        }
+        __syncthreads();
+        const int tend = min(64, last - t0 + 1);
+        for (int j = 0; j < tend; ++j) {
+            if (t0 + j > pos) break;
+            float s = 0.f;
+#pragma unroll
+            for (int d = 0; d < D; ++d) s += q[d] * sk[j][d];
+            const float mn = fmaxf(m, s);
+            const float cf = __expf(m - mn), p = __expf(s - mn);
+            l = l * cf + p;
+#pragma unroll
+            for (int d = 0; d < D; ++d) acc[d] = acc[d] * cf + p * sv[j][d];
+            m = mn;
+        }
+        __syncthreads();
+    }
+    if (valid) {
+        const float inv = 1.f / l;
+#pragma unroll
+        for (int d = 0; d < D; ++d) out[(size_t)r * NQ * D + h * D + d] = __float2bfloat16(acc[d] * inv);
+    }
+}
+
+// ---------------------------------------------------------------- atención de decode (split-K, lista de tokens opcional)
+// q_rot f32 [NQ][1][D] (C = 1). Tokens de la cabeza g: toks_all[g·tok_stride + i] (si no es nulo) o i, i < ntok.
+// grid (splits, NKV), block 128. Parciales: pm, pl [NQ][splits], pacc [NQ][splits][D]; los trozos vacíos
+// dejan m = -1e30, l = 0.
+template <class RowF>
+__device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax,
+                                            int ntok, int tok_per_split, float* __restrict__ pm, float* __restrict__ pl,
+                                            float* __restrict__ pacc, RowF row) {
+    const int split = blockIdx.x, g = blockIdx.y, splits = gridDim.x;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float sc = rsqrtf((float)D);
+    float q0[G], q1[G], m[G], l[G], a0[G], a1[G];
+#pragma unroll
+    for (int j = 0; j < G; ++j) {
+        const float* qp = q_rot + (size_t)(g * G + j) * D + 2 * lane;
+        q0[j] = qp[0] * sc; q1[j] = qp[1] * sc;
+        m[j] = -1e30f; l[j] = 0.f; a0[j] = 0.f; a1[j] = 0.f;
+    }
+    const int t0 = split * tok_per_split, t1 = min(ntok, t0 + tok_per_split);
+    const int per_warp = (t1 - t0 + 3) / 4;
+    const int w0 = t0 + warp * per_warp, w1 = min(t1, w0 + per_warp);
+    const bf16* kb = ck + (size_t)g * Nmax * D + 2 * lane;
+    const bf16* vb = cv + (size_t)g * Nmax * D + 2 * lane;
+    for (int i = w0; i < w1; ++i) {
+        const int t = row(i);
+        const float2 k = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kb + (size_t)t * D));
+        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(vb + (size_t)t * D));
+        float s[G];
+#pragma unroll
+        for (int j = 0; j < G; ++j) s[j] = q0[j] * k.x + q1[j] * k.y;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int j = 0; j < G; ++j) s[j] += __shfl_xor_sync(0xffffffffu, s[j], o);
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            const float mn = fmaxf(m[j], s[j]);
+            const float cf = __expf(m[j] - mn), p = __expf(s[j] - mn);
+            l[j] = l[j] * cf + p;
+            a0[j] = a0[j] * cf + p * v.x;
+            a1[j] = a1[j] * cf + p * v.y;
+            m[j] = mn;
+        }
+    }
+    __shared__ float sm[4][G], sl[4][G], sa[4][G][D];
+    if (lane == 0)
+#pragma unroll
+        for (int j = 0; j < G; ++j) { sm[warp][j] = m[j]; sl[warp][j] = l[j]; }
+#pragma unroll
+    for (int j = 0; j < G; ++j) { sa[warp][j][2 * lane] = a0[j]; sa[warp][j][2 * lane + 1] = a1[j]; }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < G * D; idx += blockDim.x) {
+        const int j = idx / D, d = idx % D;
+        float M = -1e30f;
+        for (int w = 0; w < 4; ++w) M = fmaxf(M, sm[w][j]);
+        float L = 0.f, A = 0.f;
+        for (int w = 0; w < 4; ++w) {
+            const float e = __expf(sm[w][j] - M);
+            L += sl[w][j] * e;
+            A += sa[w][j][d] * e;
+        }
+        const size_t o = (size_t)(g * G + j) * splits + split;
+        pacc[o * D + d] = A;
+        if (d == 0) { pm[o] = M; pl[o] = L; }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attn_decode(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax,
+            const int* __restrict__ toks_all, int tok_stride, int ntok, int tok_per_split, float* __restrict__ pm,
+            float* __restrict__ pl, float* __restrict__ pacc) {
+    const int* toks = toks_all ? toks_all + (size_t)blockIdx.y * tok_stride : nullptr;  // una lista por cabeza KV
+    decode_core(q_rot, ck, cv, Nmax, ntok, tok_per_split, pm, pl, pacc, [&](int i) { return toks ? toks[i] : i; });
+}
+
+// Decode estático (grafo): los tokens de la cabeza g se derivan de la selección sin lista intermedia:
+// sumidero [0, sink) + bloques blist[g][0..nb) (fila = badd + 16·blist + desplazamiento) + región local
+// [local0, t]. Con ring > 0 la región local está en un anillo. Sin poda (o blist nulo, capa densa): 0..t.
+// nb = nblk[g] si no es nulo, si no dyn->K. grid (splits, NKV), block 128.
+extern "C" __global__ void __launch_bounds__(128)
+attn_decode_blk(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax,
+                const int* __restrict__ blist, int bstride, const int* __restrict__ nblk, int badd, int sink, int ring,
+                const StepDyn* __restrict__ dyn, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+    const int g = blockIdx.y, t = dyn->pos;
+    const bool pr = blist && dyn->pruned;
+    const int nbk = pr ? (nblk ? nblk[g] : dyn->K) : 0, local0 = pr ? dyn->local0 : 0;
+    const int ntok = pr ? sink + nbk * 16 + t - local0 + 1 : t + 1;
+    const int tps = max((ntok + gridDim.x - 1) / gridDim.x, 64);
+    const int* bl = blist ? blist + (size_t)g * bstride : nullptr;
+    decode_core(q_rot, ck, cv, Nmax, ntok, tps, pm, pl, pacc, [&](int i) {
+        if (!pr) return ring ? ring_slot(i, sink, ring) : i;
+        if (i < sink) return i;
+        const int j = i - sink;
+        if (j < nbk * 16) return badd + bl[j >> 4] * 16 + (j & 15);
+        const int p = local0 + j - nbk * 16;
+        return ring ? ring_slot(p, sink, ring) : p;
+    });
+}
+
+// Fusiona los trozos: grid NQ, block D. out bf16 [1, NQ·D]; lse f32 [NQ].
+extern "C" __global__ void attn_decode_reduce(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+                                              int splits, bf16* __restrict__ out, float* __restrict__ lse) {
+    const int h = blockIdx.x, d = threadIdx.x;
+    const size_t base = (size_t)h * splits;
+    float M = -1e30f;
+    for (int s = 0; s < splits; ++s) M = fmaxf(M, pm[base + s]);
+    float L = 0.f, A = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        const float e = __expf(pm[base + s] - M);
+        L += pl[base + s] * e;
+        A += pacc[(base + s) * D + d] * e;
+    }
+    out[h * D + d] = __float2bfloat16(A / L);
+    if (d == 0 && lse) lse[h] = M + logf(L);
+}
+
+// Lista de tokens de una capa Memory para la consulta en la posición t: sumidero [0, sink) + bloques
+// elegidos (sel_base + sel[k]·S, bloques de S tokens) + región local [local0, t]. Un CTA de 256 hilos.
+extern "C" __global__ void build_toklist(const int* __restrict__ sel, int K, int S, int sel_base, int sink, int local0, int t,
+                                         int* __restrict__ toks, int* __restrict__ ntok) {
+    const int nloc = t - local0 + 1;
+    for (int i = threadIdx.x; i < sink; i += blockDim.x) toks[i] = i;
+    for (int i = threadIdx.x; i < K * S; i += blockDim.x) toks[sink + i] = sel_base + sel[i / S] * S + (i % S);
+    for (int i = threadIdx.x; i < nloc; i += blockDim.x) toks[sink + K * S + i] = local0 + i;
+    if (threadIdx.x == 0) *ntok = sink + K * S + nloc;
+}
+
+// =====================================================================================================
+// Decode estático (CUDA Graphs) y KV de dos niveles
+// =====================================================================================================
+
+// Lee (token, pos, seq) de memoria host mapeada y calcula los parámetros del paso. 1 hilo.
+extern "C" __global__ void step_setup(const volatile int* __restrict__ in, int W, int S, int sink, double keep, int kmax,
+                                      StepDyn* __restrict__ dyn, int* __restrict__ ids) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int token = in[0], t = in[1], seq = in[2];
+    const int local0 = (max(t + 1 - W, 0) / S) * S;
+    const int pr = local0 > sink;
+    const int nfar = pr ? local0 - sink : 0, nb = nfar / S;
+    int K = 0;
+    if (pr) K = min(max((int)floor(nb * keep + 0.5), 1), min(nb, kmax));
+    dyn->pos = t; dyn->token = token; dyn->seq = seq; dyn->pruned = pr; dyn->local0 = local0;
+    dyn->nfar = nfar; dyn->nb = nb; dyn->K = K;
+    dyn->ntok_dense[0] = dyn->ntok_dense[1] = t + 1;
+    ids[0] = token;
+}
+
+// Publica el token elegido: out[0] = token, después out[1] = seq (la CPU sondea out[1]).
+extern "C" __global__ void step_finish(const int* __restrict__ amax, const StepDyn* __restrict__ dyn, volatile int* __restrict__ out) {
+    if (threadIdx.x != 0) return;
+    out[0] = *amax;
+    __threadfence_system();
+    out[1] = dyn->seq;
+}
+
+// KV de dos niveles, capa Memory: reparte la selección en aciertos de la caché caliente (VRAM, según
+// blk2slot) y fallos (los atiende la CPU). Escribe la lista compacta de ranuras calientes por cabeza
+// (hlist [NKV][kmax], nh [NKV]) para attn_decode_blk y publica el pedido para la CPU. Un CTA de 1024 hilos.
+// Pedido (host mapeado): req_i[0] = K; q_rot en req[16 .. 16+NQ·D); selección [NKV][kmax] i32 a continuación.
+// sel: [NKV][kmax] (radix_topk_dyn).
+extern "C" __global__ void __launch_bounds__(1024)
+tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const int* __restrict__ blk2slot, int nbmax,
+          const float* __restrict__ q_rot, float* __restrict__ req, int kmax, volatile int* __restrict__ req_flag,
+          int* __restrict__ hlist, int* __restrict__ nh) {
+    const int K = dyn->pruned ? dyn->K : 0;
+    int* reqi = reinterpret_cast<int*>(req);
+    for (int i = threadIdx.x; i < NQ * D; i += blockDim.x) req[16 + i] = q_rot[i];
+    __shared__ int cnt[NKV];
+    if (threadIdx.x < NKV) cnt[threadIdx.x] = 0;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const unsigned lt = (1u << lane) - 1u;
+    for (int g = 0; g < NKV; ++g) {
+        for (int base = 0; base < K; base += blockDim.x) {
+            const int i = base + threadIdx.x;
+            int s = -1;
+            if (i < K) {
+                const int b = sel[g * kmax + i];
+                reqi[16 + NQ * D + g * kmax + i] = b;
+                s = blk2slot[(size_t)g * nbmax + b];
+            }
+            const unsigned bal = __ballot_sync(0xffffffffu, s >= 0);
+            int o = 0;
+            if (lane == 0 && bal) o = atomicAdd(&cnt[g], __popc(bal));
+            o = __shfl_sync(0xffffffffu, o, 0);
+            if (s >= 0) hlist[g * kmax + o + __popc(bal & lt)] = s;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < NKV) nh[threadIdx.x] = cnt[threadIdx.x];
+    if (threadIdx.x == 0) reqi[0] = K;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *req_flag = dyn->seq;
+}
+
+// Fusión de los trozos de la GPU con el parcial de la CPU (fallos de caché, nivel en RAM) por LSE.
+// cpu (host mapeado): [NQ][2 + D] = (m, l, acc[D]) sin normalizar, en las mismas unidades que pm/pl/pacc.
+// Espera a que la CPU publique flag == dyn->seq (con tiempo límite; si vence, marca dyn_err y sigue sin
+// el parcial de la CPU). grid NQ, block D.
+extern "C" __global__ void attn_reduce_tier(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+                                            int splits, bf16* __restrict__ out, const volatile float* __restrict__ cpu,
+                                            const volatile int* __restrict__ flag, const StepDyn* __restrict__ dyn, int* __restrict__ err) {
+    const int h = blockIdx.x, d = threadIdx.x;
+    __shared__ int ok;
+    if (d == 0) {
+        const int seq = dyn->seq;
+        int good = *(volatile int*)err == 0;
+        const long long t0 = clock64();
+        while (good && *flag != seq) {
+            if (clock64() - t0 > (1LL << 30)) { good = 0; atomicExch(err, 1); }
+            __nanosleep(256);
+        }
+        ok = good;
+    }
+    __syncthreads();
+    const size_t base = (size_t)h * splits;
+    float M = -1e30f;
+    for (int s = 0; s < splits; ++s) M = fmaxf(M, pm[base + s]);
+    float mc = -1e30f, lc = 0.f, ac = 0.f;
+    if (ok) {
+        mc = cpu[h * (2 + D)];
+        lc = cpu[h * (2 + D) + 1];
+        ac = cpu[h * (2 + D) + 2 + d];
+        if (lc > 0.f) M = fmaxf(M, mc);
+    }
+    float L = 0.f, A = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        const float e = __expf(pm[base + s] - M);
+        L += pl[base + s] * e;
+        A += pacc[(base + s) * D + d] * e;
+    }
+    if (lc > 0.f) {
+        const float e = __expf(mc - M);
+        L += lc * e;
+        A += ac * e;
+    }
+    out[h * D + d] = __float2bfloat16(A / L);
+}
+
+// Aplica las promociones que decidió la LRU de la CPU: copia el bloque del arena int8 (RAM, zero-copy) a su
+// ranura de la caché caliente (bf16) y actualiza blk2slot. promo (host mapeado): [0] = n, entradas desde
+// [4]: (g, bloque lejano, ranura, bloque expulsado o -1). Un CTA por entrada (grid ≥ n): cada uno trae su
+// tesela con cargas de 16 B emitidas a la vez (una sola latencia de PCIe por CTA). block 256.
+extern "C" __global__ void __launch_bounds__(256)
+tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, int nu, int u0, int sinkb,
+             bf16* __restrict__ tk, bf16* __restrict__ tv, int ld, int hot0, int* __restrict__ blk2slot, int nbmax) {
+    const int e = blockIdx.x;
+    if (e >= promo[0]) return;
+    const int4 ent = reinterpret_cast<const int4*>(promo)[1 + e];  // (g, b, s, old)
+    const int g = ent.x, b = ent.y, s = ent.z, old = ent.w;
+    const uint4* tile = reinterpret_cast<const uint4*>(arena + ((size_t)(sinkb + b) * nu + u0 + g) * TILE_BYTES);
+    __shared__ uint4 st[TILE_BYTES / 16];
+    if (threadIdx.x < TILE_BYTES / 16) st[threadIdx.x] = tile[threadIdx.x];
+    __syncthreads();
+    const int8_t* q = reinterpret_cast<const int8_t*>(st);
+    const float* sc = reinterpret_cast<const float*>(q + 2048);
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+        const int tt = i / D, c = i % D;
+        const size_t row = ((size_t)g * ld + hot0 + s * 16 + tt) * D + c;
+        tk[row] = __float2bfloat16((float)q[c * 16 + tt] * sc[tt]);
+        tv[row] = __float2bfloat16((float)q[1024 + i] * sc[16 + tt]);
+    }
+    if (threadIdx.x == 0) {
+        if (old >= 0) blk2slot[(size_t)g * nbmax + old] = -1;
+        blk2slot[(size_t)g * nbmax + b] = s;
+    }
+}
+
+// Pasa la caché completa de una capa (tras el prefill) a dos niveles: todas las posiciones < n al arena int8
+// y las residentes (sumidero + últimas `ring`) al anillo. grid (n, 4: K0 K1 V0 V1), block 64.
+extern "C" __global__ void tier_migrate(const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax, int n, bf16* __restrict__ tk,
+                                        bf16* __restrict__ tv, int ld, int sink, int ring, uint8_t* __restrict__ arena, int nu, int u0) {
+    const int p = blockIdx.x, hv = blockIdx.y & 1, isv = blockIdx.y >> 1, i = threadIdx.x;
+    const bf16* src = (isv ? cv : ck) + ((size_t)hv * Nmax + p) * D;
+    const bf16 x = src[i];
+    arena_put(arena, nu, u0 + hv, p, __bfloat162float(x), isv);
+    if (p < sink || p >= max(sink, n - ring)) (isv ? tv : tk)[((size_t)hv * ld + ring_slot(p, sink, ring)) * D + i] = x;
+}

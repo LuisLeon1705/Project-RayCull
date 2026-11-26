@@ -1,0 +1,280 @@
+//! Paso de decode estático (hito E4) y KV de dos niveles (hito E5).
+//!
+//! Todos los kernels del paso tienen rejilla y punteros fijos; lo que cambia de un paso a otro (posición,
+//! K, inicio de la región local, nº de tokens por cabeza) lo calcula `step_setup` en la GPU a partir de
+//! (token, pos, seq) en memoria host mapeada. Así el paso entero se captura una vez en un CUDA Graph y
+//! cada token cuesta un solo lanzamiento. El resultado vuelve por zero-copy (sin memcpy ni eventos).
+//!
+//! Con los dos niveles activos, cada capa Memory publica su selección en el buzón, la CPU atiende los
+//! fallos (`crate::tier`) y la GPU fusiona por LSE; las promociones a la caché caliente se aplican en un
+//! stream lateral que se une al final del paso.
+use super::*;
+use crate::tier::{TierCfg, RING};
+use std::ptr::{read_volatile, write_volatile};
+use std::time::{Duration, Instant};
+
+impl Qwen2 {
+    /// Encola un paso de decode completo (sin sincronizar). No depende de la posición: se puede capturar.
+    fn enqueue_step(&self) -> Result<()> {
+        let s = &self.stream;
+        let e = &self.ecfg;
+        let (h, nq, i_sz, v) = (self.cfg.hidden_size, self.cfg.num_attention_heads, self.cfg.intermediate_size, self.cfg.vocab_size);
+        let (h_i, i_i, v_i) = (h as i32, i_sz as i32, v as i32);
+        let eps = self.cfg.rms_norm_eps as f32;
+        let dynp = self.dynb.ptr;
+        let null = 0u64;
+        let (w_i, s_i, sink_i) = (e.window as i32, e.block as i32, e.sink as i32);
+        let kmax = self.index.as_ref().map(|ix| ix.kmax).unwrap_or(1);
+        let (keep, kmax_i) = (e.keep, kmax as i32);
+        let one = 1i32;
+        let splits = self.max_splits;
+        let sp_i = splits as i32;
+        unsafe {
+            launch(&self.k.setup, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.io_in.dptr, w_i, s_i, sink_i, keep, kmax_i, dynp, self.ids.ptr])?;
+            launch(&self.k.embed, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr, self.x.ptr, h_i])?;
+        }
+        for l in 0..self.cfg.num_hidden_layers {
+            let lw = &self.layers[l];
+            unsafe {
+                launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln1.ptr, self.xn.ptr, h_i, eps])?;
+            }
+            self.blas.gemm_bf16(self.xn.ptr, lw.wqkv.ptr, self.qkv.ptr, 1, (nq + 4) * 64, h, 0.0)?;
+            let li = self.index.as_ref().and_then(|ix| ix.layers.iter().position(|&x| x == l));
+            let ti = self.tier_layer[l];
+            // caché de la capa: completa [NKV][nmax] o dos niveles (anillo + caliente) [NKV][ld]
+            let (ck, cv, ld, ring, arena, nu, u0) = match (ti, &self.tier) {
+                (Some(ti), Some(t)) => {
+                    let (ck, cv) = t.kv_ptrs(ti);
+                    (ck, cv, t.ld, RING as i32, t.arena.dptr, t.nu as i32, (ti * 2) as i32)
+                }
+                _ => {
+                    let (ck, cv) = self.layer_cache(l);
+                    (ck, cv, self.nmax, 0i32, 0u64, 0i32, 0i32)
+                }
+            };
+            let ld_i = ld as i32;
+            let (qpre_p, kpre_p) = match (&self.index, li) {
+                (Some(ix), Some(_)) => (ix.qpre.ptr, ix.kpre.ptr),
+                _ => (null, null),
+            };
+            let (c_i, z_i) = (1i32, 0i32);
+            unsafe {
+                launch(&self.k.qkv, (1, (nq + 4) as u32, 1), (64, 1, 1), 0, s,
+                    kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
+                           dynp, ring, sink_i, arena, nu, u0])?;
+            }
+            let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
+            if let (Some(ix), Some(li)) = (&self.index, li) {
+                let carry = ix.carry.at(li * 2 * 64 * 4);
+                let u0 = li * 2;
+                let (n64, n128, n448, zero_l) = (64i32, 128i32, 448i32, 0i64);
+                let (g64, g128, g448, gw1k, gw1q, gw2) = (64i64, 128i64, 448i64, (128 * 256) as i64, (448 * 256) as i64, (256 * 16) as i64);
+                let (codes_g, scales_g) = ((self.nmax * 8) as i64, self.nmax as i64);
+                let (no, yes) = (0i32, 1i32);
+                unsafe {
+                    // código int4 del token nuevo (ambas cabezas): φ([k_t, k_{t-1}])
+                    launch(&ix.f_mlp1, (8, 2, 1), (256, 1, 1), 0, s,
+                        kargs![ix.kpre.ptr, g64, n64, carry, g64, n128, ix.wp("phi_w1", u0, 128 * 256), gw1k, ix.wp("phi_b1", u0, 256),
+                               ix.wp("k_mu", u0, 128), ix.wp("k_sd", u0, 128), g128, ix.hid.ptr, dynp, no])?;
+                    launch(&ix.f_mlp2, (2, 1, 1), (256, 1, 1), 0, s,
+                        kargs![ix.hid.ptr, ix.wp("phi_w2", u0, 256 * 16), gw2, ix.wp("phi_b2", u0, 16), null,
+                               ix.codes.at(u0 * self.nmax * 8), codes_g, ix.scales.at(u0 * self.nmax * 2), scales_g, dynp, no])?;
+                }
+                dtod_async(carry, ix.kpre.ptr, 2 * 64 * 4, s)?;
+                if pruned {
+                    let nbmax = (self.nmax - e.sink) / e.block;
+                    let (zero_n, ldn) = (0i32, self.nmax as i64);
+                    unsafe {
+                        // consulta z = ψ(q del grupo), puntuación de los bloques lejanos y top-K
+                        launch(&ix.f_mlp1, (8, 2, 1), (256, 1, 1), 0, s,
+                            kargs![ix.qpre.ptr, g448, n448, ix.qpre.ptr, zero_l, n448, ix.wp("psi_w1", u0, 448 * 256), gw1q,
+                                   ix.wp("psi_b1", u0, 256), ix.wp("q_mu", u0, 448), ix.wp("q_sd", u0, 448), g448, ix.hid.ptr, dynp, yes])?;
+                        launch(&ix.f_mlp2, (2, 1, 1), (256, 1, 1), 0, s,
+                            kargs![ix.hid.ptr, ix.wp("psi_w2", u0, 256 * 16), gw2, ix.wp("psi_b2", u0, 16), ix.z.ptr,
+                                   null, zero_l, null, zero_l, dynp, yes])?;
+                        let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * 8);
+                        let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
+                        launch(&ix.f_score, (nbmax.div_ceil(256) as u32, 2, 1), (256, 1, 1), 0, s,
+                            kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
+                        launch(&ix.f_radix_dyn, (2, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i])?;
+                    }
+                }
+            }
+            // lista de bloques que atiende la GPU: selección completa (KV en VRAM) o solo aciertos calientes
+            let (blist, nblk, badd) = match (pruned, ti, &self.tier) {
+                (true, Some(ti), Some(t)) => {
+                    let ix = self.index.as_ref().unwrap();
+                    let nbm = t.nbmax as i32;
+                    unsafe {
+                        launch(&self.k.tier_post, (1, 1, 1), (1024, 1, 1), 0, s,
+                            kargs![ix.sel.ptr, dynp, t.blk2slot_ptr(ti), nbm, self.qrot.ptr, t.req_dptr(ti), kmax_i, t.req_flag_dptr(ti),
+                                   self.toks.ptr, self.ntok2.ptr])?;
+                    }
+                    (self.toks.ptr, self.ntok2.ptr, t.near as i32)
+                }
+                (true, _, _) => (self.index.as_ref().unwrap().sel.ptr, null, sink_i),
+                _ => (null, null, 0i32),
+            };
+            unsafe {
+                launch(&self.k.decode_blk, (splits as u32, 2, 1), (128, 1, 1), 0, s,
+                    kargs![self.qrot.ptr, ck, cv, ld_i, blist, kmax_i, nblk, badd, sink_i, ring, dynp, self.pm.ptr, self.pl.ptr, self.pacc.ptr])?;
+            }
+            match (ti, &self.tier, pruned) {
+                (Some(ti), Some(t), true) => unsafe {
+                    let err = self.io_out.dptr + 8;
+                    launch(&self.k.reduce_tier, (nq as u32, 1, 1), (64, 1, 1), 0, s,
+                        kargs![self.pm.ptr, self.pl.ptr, self.pacc.ptr, sp_i, self.attn_o.ptr, t.resp_dptr(ti), t.resp_flag_dptr(ti), dynp, err])?;
+                    // promociones a la caché caliente en el stream lateral (fuera de la ruta crítica)
+                    self.evs[l].record(s)?;
+                    self.side.wait(&self.evs[l])?;
+                    let (nu_i, u0_i, sinkb, hot0, nbm) = (t.nu as i32, (ti * 2) as i32, (e.sink / 16) as i32, t.near as i32, t.nbmax as i32);
+                    launch(&self.k.promote, ((2 * t.cfg.promote_max).max(1) as u32, 1, 1), (256, 1, 1), 0, &self.side,
+                        kargs![t.promo_dptr(ti), t.arena.dptr, nu_i, u0_i, sinkb, ck, cv, ld_i, hot0, t.blk2slot_ptr(ti), nbm])?;
+                },
+                _ => unsafe {
+                    launch(&self.k.reduce, (nq as u32, 1, 1), (64, 1, 1), 0, s,
+                        kargs![self.pm.ptr, self.pl.ptr, self.pacc.ptr, sp_i, self.attn_o.ptr, null])?;
+                },
+            }
+            self.blas.gemm_bf16(self.attn_o.ptr, lw.wo.ptr, self.x.ptr, 1, h, nq * 64, 1.0)?;
+            unsafe {
+                launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln2.ptr, self.xn.ptr, h_i, eps])?;
+            }
+            self.blas.gemm_bf16(self.xn.ptr, lw.wgu.ptr, self.gu.ptr, 1, 2 * i_sz, h, 0.0)?;
+            unsafe {
+                launch(&self.k.silu, (i_sz.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.gu.ptr, self.act.ptr, i_i, one])?;
+            }
+            self.blas.gemm_bf16(self.act.ptr, lw.wd.ptr, self.x.ptr, 1, h, i_sz, 1.0)?;
+        }
+        unsafe {
+            launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, self.norm.ptr, self.xn.ptr, h_i, eps])?;
+        }
+        self.blas.gemm_bf16(self.xn.ptr, self.embed.ptr, self.logits.ptr, 1, v, h, 0.0)?;
+        unsafe {
+            launch(&self.k.argmax, (1, 1, 1), (1024, 1, 1), 0, s, kargs![self.logits.ptr, v_i, self.amax.ptr])?;
+            launch(&self.k.finish, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.amax.ptr, dynp, self.io_out.dptr])?;
+        }
+        if self.tier.is_some() {
+            self.ev_join.record(&self.side)?;
+            s.wait(&self.ev_join)?;
+        }
+        Ok(())
+    }
+
+    /// Un paso de decode: procesa `token` en la posición `pos` y devuelve el siguiente (argmax).
+    /// Con `use_graph` la primera llamada captura el grafo y las siguientes lo relanzan.
+    pub fn step(&mut self, token: u32, pos: usize) -> Result<u32> {
+        if pos >= self.nmax {
+            return Err(format!("posición {pos} fuera de la caché ({})", self.nmax).into());
+        }
+        if self.cache_k.is_none() && self.tier_layer.iter().any(|t| t.is_none()) {
+            return Err("sin caché completa todas las capas deben usar los dos niveles".into());
+        }
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let seq = self.seq as i32;
+        let p = self.io_in.ptr as *mut i32;
+        unsafe {
+            write_volatile(p, token as i32);
+            write_volatile(p.add(1), pos as i32);
+            write_volatile(p.add(2), seq);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if self.use_graph {
+            if self.graph.is_none() {
+                self.stream.begin_capture()?;
+                let r = self.enqueue_step();
+                let g = self.stream.end_capture();
+                r?;
+                self.graph = Some(g?);
+            }
+            self.graph.as_ref().unwrap().launch(&self.stream)?;
+        } else {
+            self.enqueue_step()?;
+        }
+        self.stream.query()?; // en WDDM fuerza el envío del lote
+        let o = self.io_out.ptr as *const i32;
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        while unsafe { read_volatile(o.add(1)) } != seq {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins & 0xffff == 0 {
+                self.stream.query()?;
+                if t0.elapsed() > Duration::from_secs(20) {
+                    return Err(format!("el paso {seq} no terminó en 20 s").into());
+                }
+            }
+        }
+        if unsafe { read_volatile(o.add(2)) } != 0 {
+            return Err("buzón: la CPU no respondió a tiempo (nivel en RAM)".into());
+        }
+        // fracción atendida por las capas Memory (analítica, igual que en `forward`)
+        let e = &self.ecfg;
+        let local0 = ((pos + 1).saturating_sub(e.window) / e.block) * e.block;
+        if local0 > e.sink && self.index.is_some() {
+            let nb = (local0 - e.sink) / e.block;
+            let k = ((nb as f64 * e.keep).round() as usize).clamp(1, nb.min(self.index.as_ref().unwrap().kmax));
+            self.last_attended = (e.sink + k * e.block + pos + 1 - local0) as f64 / (pos + 1) as f64;
+        }
+        Ok(unsafe { read_volatile(o) } as u32)
+    }
+
+    /// Activa el KV de dos niveles en las capas Memory con índice. Con `migrate = Some(n)` pasa a los dos
+    /// niveles las n posiciones ya escritas en la caché completa (tras un prefill); si todas las capas
+    /// quedan en dos niveles libera la caché completa.
+    pub fn enable_tier(&mut self, gpu: &Gpu, cfg: TierCfg, migrate: Option<usize>) -> Result<()> {
+        let ix = self.index.as_ref().ok_or("los dos niveles necesitan el índice por token")?;
+        let mut tl = vec![None; self.cfg.num_hidden_layers];
+        let mut nt = 0;
+        for (l, slot) in tl.iter_mut().enumerate() {
+            if self.ecfg.layers[l] == LayerPolicy::Memory && ix.layers.contains(&l) {
+                *slot = Some(nt);
+                nt += 1;
+            }
+        }
+        if nt == 0 {
+            return Err("ninguna capa Memory con índice".into());
+        }
+        if self.cache_k.is_none() && nt < self.cfg.num_hidden_layers {
+            return Err("sin caché completa todas las capas deben ser Memory con índice (preset sparse-all)".into());
+        }
+        let mut t = Tier::new(gpu, nt, self.ecfg.sink, self.nmax, ix.kmax, cfg)?;
+        memset_async(t.blk2slot.ptr, 0xff, t.blk2slot.bytes, &self.stream)?;
+        if let Some(n) = migrate {
+            let (n_i, nmax_i, ld_i, sink_i, ring_i, nu_i) = (n as i32, self.nmax as i32, t.ld as i32, self.ecfg.sink as i32, RING as i32, t.nu as i32);
+            for (l, ti) in tl.iter().enumerate() {
+                if let Some(ti) = *ti {
+                    let (ck, cv) = self.layer_cache(l);
+                    let (tk, tv) = t.kv_ptrs(ti);
+                    let u0 = (ti * 2) as i32;
+                    unsafe {
+                        launch(&self.k.migrate, (n as u32, 4, 1), (64, 1, 1), 0, &self.stream,
+                            kargs![ck, cv, nmax_i, n_i, tk, tv, ld_i, sink_i, ring_i, t.arena.dptr, nu_i, u0])?;
+                    }
+                }
+            }
+        }
+        self.stream.sync()?;
+        if nt == self.cfg.num_hidden_layers {
+            self.cache_k = None;
+            self.cache_v = None;
+        }
+        // el hilo que lanza los pasos sondea el resultado: núcleo 0, fuera del coordinador y del pool
+        crate::pool::pin_current_thread(0);
+        t.start_worker();
+        self.tier = Some(t);
+        self.tier_layer = tl;
+        self.graph = None;
+        Ok(())
+    }
+}
+
+impl Drop for Qwen2 {
+    fn drop(&mut self) {
+        let _ = self.stream.sync();
+        let _ = self.side.sync();
+        if let Some(t) = &mut self.tier {
+            t.stop_worker();
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "raycull-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Motor de inferencia de RayCull: Qwen2 con capas de memoria podadas por un índice por token"
+
+[dependencies]
+raycull-cuda = { path = "../raycull-cuda" }
+half.workspace = true
+safetensors = "0.8"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[[bin]]
+name = "raycull"
+path = "src/bin/raycull.rs"

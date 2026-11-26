@@ -1,0 +1,11 @@
+[package]
+name = "raycull-cuda"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+cudarc.workspace = true
+
+[build-dependencies]
+cc = "1"

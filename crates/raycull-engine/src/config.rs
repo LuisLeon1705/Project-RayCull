@@ -1,0 +1,194 @@
+//! Configuración del modelo (config.json de Hugging Face) y del motor (política de atención por capa).
+use serde::Deserialize;
+use std::path::Path;
+
+pub type Result<T> = raycull_cuda::Result<T>;
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ModelConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    pub max_position_embeddings: usize,
+    pub vocab_size: usize,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+}
+
+impl ModelConfig {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let txt = std::fs::read_to_string(dir.join("config.json"))?;
+        Ok(serde_json::from_str(&txt)?)
+    }
+    pub fn head_dim(&self) -> usize {
+        self.hidden_size / self.num_attention_heads
+    }
+    pub fn group(&self) -> usize {
+        self.num_attention_heads / self.num_key_value_heads
+    }
+    /// Bytes de KV (K+V, fp16) por token y capa.
+    pub fn kv_bytes_per_token_layer(&self) -> usize {
+        2 * self.num_key_value_heads * self.head_dim() * 2
+    }
+    /// Qwen2.5-0.5B (para pruebas sin el fichero).
+    pub fn qwen25_05b() -> Self {
+        Self {
+            hidden_size: 896,
+            intermediate_size: 4864,
+            num_hidden_layers: 24,
+            num_attention_heads: 14,
+            num_key_value_heads: 2,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e6,
+            max_position_embeddings: 32768,
+            vocab_size: 151936,
+            tie_word_embeddings: true,
+        }
+    }
+}
+
+/// Cómo atiende cada capa al historial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPolicy {
+    /// Atención causal completa; KV entero en VRAM.
+    Dense,
+    /// Solo sumidero + ventana local (requiere un modelo entrenado así).
+    Local,
+    /// Sumidero + ventana local + bloques lejanos elegidos por el índice por token
+    /// (KV lejano en dos niveles: caché caliente en VRAM y arena int8 en RAM).
+    Memory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    /// 21 capas densas + capas de memoria podadas. Validado en la Fase 1 con Qwen2.5-0.5B sin reentrenar.
+    RetrofitMem3,
+    /// Índice por token en todas las capas. Requiere índices entrenados para las 24 capas (pendiente).
+    SparseAll,
+    /// Variante B: capas normales solo locales + capas de memoria. Requiere ajustar el modelo (Fase 3).
+    VariantB,
+}
+
+impl Preset {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "retrofit" | "retrofit-mem3" => Some(Self::RetrofitMem3),
+            "sparse-all" => Some(Self::SparseAll),
+            "varb" | "variant-b" => Some(Self::VariantB),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RetrofitMem3 => "retrofit-mem3",
+            Self::SparseAll => "sparse-all",
+            Self::VariantB => "variant-b",
+        }
+    }
+    pub const ALL: [Preset; 3] = [Preset::RetrofitMem3, Preset::SparseAll, Preset::VariantB];
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub layers: Vec<LayerPolicy>,
+    /// Ventana local residente (tokens).
+    pub window: usize,
+    /// Tokens sumidero iniciales, siempre residentes.
+    pub sink: usize,
+    /// Granularidad de selección (tokens por bloque).
+    pub block: usize,
+    /// Fracción de bloques lejanos que se atienden.
+    pub keep: f64,
+    /// Dimensión y bits del índice por token.
+    pub index_dim: usize,
+    pub index_bits: usize,
+    /// Capacidad de la caché caliente en VRAM, en tokens por capa de memoria y flujo.
+    pub hot_tokens: usize,
+    /// Si false, el KV lejano de las capas de memoria vive entero en VRAM (sin nivel en RAM).
+    pub cold_tier: bool,
+}
+
+impl EngineConfig {
+    pub fn preset(p: Preset, n_layers: usize, memory_layers: &[usize]) -> Self {
+        let layers = (0..n_layers)
+            .map(|l| match p {
+                Preset::SparseAll => LayerPolicy::Memory,
+                _ if memory_layers.contains(&l) => LayerPolicy::Memory,
+                Preset::RetrofitMem3 => LayerPolicy::Dense,
+                Preset::VariantB => LayerPolicy::Local,
+            })
+            .collect();
+        Self {
+            layers,
+            window: 1024,
+            sink: 64,
+            block: 16,
+            keep: 0.05,
+            index_dim: 16,
+            index_bits: 4,
+            hot_tokens: 32 * 1024,
+            cold_tier: true,
+        }
+    }
+
+    pub fn count(&self, p: LayerPolicy) -> usize {
+        self.layers.iter().filter(|&&x| x == p).count()
+    }
+
+    /// Bytes del índice por token y cabeza KV (códigos + escala fp16).
+    pub fn index_bytes_per_token_head(&self) -> usize {
+        self.index_dim * self.index_bits / 8 + 2
+    }
+
+    /// Comprueba la configuración frente a lo que el modelo puede hacer. Devuelve errores bloqueantes
+    /// y avisos. `local_trained`: el modelo fue ajustado para capas solo locales.
+    pub fn validate(&self, model: &ModelConfig, local_trained: bool, indexed_layers: &[usize]) -> (Vec<String>, Vec<String>) {
+        let (mut err, mut warn) = (Vec::new(), Vec::new());
+        if self.layers.len() != model.num_hidden_layers {
+            err.push(format!("{} políticas para {} capas", self.layers.len(), model.num_hidden_layers));
+        }
+        if self.count(LayerPolicy::Local) > 0 && !local_trained {
+            err.push(
+                "capas solo locales con un modelo no ajustado: en la Fase 1 la Variante B sin ajuste fino dio NIAH 0 %".into(),
+            );
+        }
+        for (l, p) in self.layers.iter().enumerate() {
+            if *p == LayerPolicy::Memory && !indexed_layers.contains(&l) {
+                warn.push(format!("capa {l}: política Memory sin índice entrenado"));
+            }
+        }
+        if self.window % self.block != 0 || self.sink % self.block != 0 {
+            err.push("ventana y sumidero deben ser múltiplos del bloque".into());
+        }
+        if !(0.0..=1.0).contains(&self.keep) {
+            err.push("keep fuera de [0, 1]".into());
+        }
+        (err, warn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets() {
+        let m = ModelConfig::qwen25_05b();
+        let mem = [11, 13, 16];
+        let r = EngineConfig::preset(Preset::RetrofitMem3, 24, &mem);
+        assert_eq!((r.count(LayerPolicy::Dense), r.count(LayerPolicy::Memory)), (21, 3));
+        let s = EngineConfig::preset(Preset::SparseAll, 24, &mem);
+        assert_eq!(s.count(LayerPolicy::Memory), 24);
+        let b = EngineConfig::preset(Preset::VariantB, 24, &mem);
+        assert_eq!((b.count(LayerPolicy::Local), b.count(LayerPolicy::Memory)), (21, 3));
+        assert!(b.validate(&m, false, &mem).0.iter().any(|e| e.contains("NIAH 0 %")));
+        assert!(r.validate(&m, false, &mem).0.is_empty());
+        assert_eq!(s.validate(&m, false, &mem).1.len(), 21);
+        assert_eq!(r.index_bytes_per_token_head(), 10);
+        assert_eq!(m.kv_bytes_per_token_layer(), 512);
+    }
+}

@@ -1,0 +1,20 @@
+# compilación
+/target/
+target/
+
+# pesos y artefactos grandes (los índices entrenados se regeneran con py/phase1.py train-tok / export-tok)
+/models/*.safetensors
+
+# resultados en bruto (los resúmenes .md y las referencias .json sí se versionan)
+/results/*.csv
+
+# Python
+/py/.venv/
+/py/data/
+__pycache__/
+*.pyc
+
+# perfiles y temporales
+*.nsys-rep
+*.sqlite
+*.qdstrm
