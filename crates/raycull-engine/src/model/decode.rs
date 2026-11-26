@@ -61,7 +61,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (1, (nq + 4) as u32, 1), (64, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           dynp, ring, sink_i, arena, nu, u0])?;
+                           dynp, ring, sink_i, arena, nu, u0, 0i32])?;
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
             if let (Some(ix), Some(li)) = (&self.index, li) {

@@ -403,6 +403,60 @@ impl Drop for Graph {
     }
 }
 
+/// Copia 2D asíncrona host → dispositivo (`height` filas de `width` bytes; pitches en bytes).
+///
+/// # Safety
+/// `src` debe ser memoria host bloqueada válida para `height` filas de `spitch` bytes.
+pub unsafe fn memcpy2d_htod_async(dst: sys::CUdeviceptr, dpitch: usize, src: *const u8, spitch: usize, width: usize, height: usize,
+                                  s: &Stream) -> Result<()> {
+    let p = sys::CUDA_MEMCPY2D {
+        srcXInBytes: 0,
+        srcY: 0,
+        srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_HOST,
+        srcHost: src as *const c_void,
+        srcDevice: 0,
+        srcArray: std::ptr::null_mut(),
+        srcPitch: spitch,
+        dstXInBytes: 0,
+        dstY: 0,
+        dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+        dstHost: std::ptr::null_mut(),
+        dstDevice: dst,
+        dstArray: std::ptr::null_mut(),
+        dstPitch: dpitch,
+        WidthInBytes: width,
+        Height: height,
+    };
+    check(sys::cuMemcpy2DAsync_v2(&p, s.0), "cuMemcpy2DAsync")
+}
+
+/// Copia 2D asíncrona dispositivo → host (`height` filas de `width` bytes; pitches en bytes).
+///
+/// # Safety
+/// `dst` debe ser memoria host bloqueada válida para `height` filas de `dpitch` bytes.
+pub unsafe fn memcpy2d_dtoh_async(dst: *mut u8, dpitch: usize, src: sys::CUdeviceptr, spitch: usize, width: usize, height: usize,
+                                  s: &Stream) -> Result<()> {
+    let p = sys::CUDA_MEMCPY2D {
+        srcXInBytes: 0,
+        srcY: 0,
+        srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+        srcHost: std::ptr::null(),
+        srcDevice: src,
+        srcArray: std::ptr::null_mut(),
+        srcPitch: spitch,
+        dstXInBytes: 0,
+        dstY: 0,
+        dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_HOST,
+        dstHost: dst as *mut c_void,
+        dstDevice: 0,
+        dstArray: std::ptr::null_mut(),
+        dstPitch: dpitch,
+        WidthInBytes: width,
+        Height: height,
+    };
+    check(sys::cuMemcpy2DAsync_v2(&p, s.0), "cuMemcpy2DAsync")
+}
+
 /// Copia asíncrona dispositivo → dispositivo.
 pub fn dtod_async(dst: sys::CUdeviceptr, src: sys::CUdeviceptr, bytes: usize, s: &Stream) -> Result<()> {
     unsafe { check(sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, s.0), "cuMemcpyDtoDAsync") }

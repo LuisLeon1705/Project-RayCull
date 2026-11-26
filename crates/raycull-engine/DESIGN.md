@@ -73,6 +73,7 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
 | `attn` | ✅ referencia | fusión LSE de parciales (probada frente a atención completa) |
 | `model` | ✅ E2/E3 | forward Qwen2 (cuBLAS bf16 + kernels propios), RoPE/YaRN, prefill y decode; capas Memory con índice por token en GPU (`results/engine_e2.md`) |
 | `model::decode` | ✅ E4/E5 | paso de decode estático capturado en un CUDA Graph (`step`), activación y migración de los dos niveles (`enable_tier`) |
+| `model::prefill` | ✅ | prefill por trozos con tensor cores (`attn_prefill_tc`, mma bf16): denso o disperso por el índice; con dos niveles escribe anillo + arena int8 + índice sin caché completa (`results/engine_prefill.md`) |
 | `tier` | ✅ E5 | anillo + caché caliente en VRAM, arena int8 en RAM, hilo coordinador + pool AVX2, buzón por capa (`results/engine_e4e5.md`) |
 | `pool` | ✅ | pool de hilos fijados con despacho por espera activa |
 | `sched` | E6 | micro-lotes de flujos |
@@ -90,6 +91,8 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
 - **E5 (hecho, `results/engine_e4e5.md`):** KV en dos niveles. A 512K usa 2,1 GiB de VRAM frente a 6,9
   (70 tok/s frente a 142). Frente a todo en VRAM: KL 0,004 nats y argmax 23/24 a 20K.
   Pendiente: modo híbrido (GPU por zero-copy + CPU) y probar 1M.
+- **P (hecho, `results/engine_prefill.md`):** prefill con tensor cores, 6,2× más rápido que el fp32 a 20K.
+  Ingesta en dos niveles con VRAM acotada (2,3 GiB de pico a 256K). Aguja recuperada a 256K con texto real.
 - **E6:** varios flujos (micro-lotes), amortizando la lectura de pesos.
 - **Q (paralelo, Python):** índice por token para las 24 capas y validación de calidad de `sparse-all`.
   Decide el preset por defecto.
@@ -105,3 +108,5 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
 5. **Localidad real de la caché caliente a 256K+:** sin medir. Las cifras de E5 a 256K–512K usan KV sintético;
    falta un prefill rápido para medir con texto real.
 4. **YaRN > 32K** degrada al modelo denso. Las cifras de calidad a 128K–256K miden en parte al profesor.
+   El factor debe salir de la longitud del prompt: 256K → ×8. Con ×16, que daba la regla de `day2.py` en cuanto
+   prompt + generación pasaban de 256K, ni PyTorch denso recupera la aguja.

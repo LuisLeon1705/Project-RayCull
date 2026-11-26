@@ -80,14 +80,14 @@ extern "C" __global__ void argmax_f32(const float* __restrict__ v, int n, int* _
 // ---------------------------------------------------------------- arena int8 (RAM, zero-copy)
 // Cuantiza un vector de 64 valores (un valor por hilo, CTA de 64 hilos) a int8 con escala absmax/127 y lo
 // escribe en la tesela de (pos, unidad u) del arena. `isv` = 0 para K, 1 para V.
-__device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos, float v, int isv) {
+__device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos, float v, int isv, int apos0 = 0) {
     float a = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     __shared__ float wm[2];
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();
     const float sc = fmaxf(fmaxf(wm[0], wm[1]), 1e-8f) / 127.f;
-    uint8_t* t = arena + ((size_t)(pos >> 4) * nu + u) * TILE_BYTES;
+    uint8_t* t = arena + ((size_t)((pos - apos0) >> 4) * nu + u) * TILE_BYTES;
     const int tt = pos & 15;
     // K traspuesta [canal][token]; V por filas [token][canal]
     reinterpret_cast<int8_t*>(t)[isv ? 1024 + tt * D + threadIdx.x : threadIdx.x * 16 + tt] = (int8_t)rintf(v / sc);
@@ -100,11 +100,13 @@ __device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos
 // opcionales (si no nulos): q_pre f32 [C][NQ][D], k_pre f32 [C][NKV][D] (para el índice por token).
 // Decode estático: si `dyn` no es nulo, start = dyn->pos. KV de dos niveles: si ring > 0 la caché es un
 // anillo (sumidero + ring) y la posición p va a ring_slot(p); si `arena` no es nulo, K (rotada) y V se
-// copian además en int8 al arena en RAM (unidades u0, u0+1 de nu).
+// copian además en int8 al arena en RAM (unidades u0, u0+1 de nu), con las teselas contadas desde la posición
+// `apos0` (múltiplo de 16; el prefill las construye en VRAM y las copia al arena por trozos).
 extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* __restrict__ bias, const float* __restrict__ inv_freq,
                                     float att, int C, int start, int Nmax, float* __restrict__ q_rot, bf16* __restrict__ ck,
                                     bf16* __restrict__ cv, float* __restrict__ q_pre, float* __restrict__ k_pre,
-                                    const StepDyn* __restrict__ dyn, int ring, int sink, uint8_t* __restrict__ arena, int nu, int u0) {
+                                    const StepDyn* __restrict__ dyn, int ring, int sink, uint8_t* __restrict__ arena, int nu, int u0,
+                                    int apos0) {
     const int r = blockIdx.x, h = blockIdx.y, i = threadIdx.x;  // h: 0..13 q, 14..15 k, 16..17 v
     if (dyn) start = dyn->pos;
     const int col = h * D + i;
@@ -114,14 +116,18 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
     if (h >= NQ + NKV) {  // V
         const int hv = h - NQ - NKV;
         cv[((size_t)hv * Nmax + slot) * D + i] = __float2bfloat16(x);
-        if (arena) arena_put(arena, nu, u0 + hv, pos, x, 1);
+        if (arena) arena_put(arena, nu, u0 + hv, pos, x, 1, apos0);
         return;
     }
     __shared__ float sx[D];
     sx[i] = x;
     __syncthreads();
+    // ángulo en fp32 como PyTorch, coseno/seno exactos en doble: con --use_fast_math cosf/sinf son __cosf/__sinf,
+    // que pierden precisión con ángulos grandes (posición × inv_freq llega a ~1e5–1e6 rad en contexto largo)
     const float ang = (float)pos * inv_freq[i & 31];
-    const float c = cosf(ang) * att, s = sinf(ang) * att;
+    double sd, cd;
+    sincos((double)ang, &sd, &cd);
+    const float c = (float)cd * att, s = (float)sd * att;
     const float rot = i < 32 ? -sx[i + 32] : sx[i - 32];
     const float y = x * c + rot * s;
     if (h < NQ) {
@@ -130,7 +136,7 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
     } else {
         ck[((size_t)(h - NQ) * Nmax + slot) * D + i] = __float2bfloat16(y);
         if (k_pre) k_pre[((size_t)r * NKV + (h - NQ)) * D + i] = x;
-        if (arena) arena_put(arena, nu, u0 + h - NQ, pos, y, 0);
+        if (arena) arena_put(arena, nu, u0 + h - NQ, pos, y, 0, apos0);
     }
 }
 
@@ -459,4 +465,191 @@ extern "C" __global__ void tier_migrate(const bf16* __restrict__ ck, const bf16*
     const bf16 x = src[i];
     arena_put(arena, nu, u0 + hv, p, __bfloat162float(x), isv);
     if (p < sink || p >= max(sink, n - ring)) (isv ? tv : tk)[((size_t)hv * ld + ring_slot(p, sink, ring)) * D + i] = x;
+}
+
+// =====================================================================================================
+// Prefill con tensor cores (estilo FlashAttention-2, mma.sync m16n8k16 bf16 → f32)
+// =====================================================================================================
+__device__ __forceinline__ void mma16816(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned pack_bf16(float lo, float hi) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<unsigned*>(&v);
+}
+
+#define PF_ROWS 64   // filas de consulta por CTA (4 warps × 16)
+#define PF_STR 72    // stride en bf16 de las filas en shared (sin conflictos de banco)
+
+// Atención causal de un trozo de prefill [start, start+C) sobre una lista virtual de bloques de 16 tokens:
+//   sumidero [0, sink) · lejanos [sink, F) (todos, o los `kt` elegidos por tesela en `sel`) · locales [max(F,sink), fila].
+// Los bloques del sumidero y locales se leen de la caché bf16 (anillo si ring > 0, por posición si ring = 0).
+// Los lejanos, de las teselas int8 de `stg` ([b][NKV][TILE_BYTES], copia del arena) o, si stg es nulo, de la caché
+// por posición. q_rot f32 [NQ][C][D]; out bf16 [C][NQ·D]. grid (ceil(C/64), NQ), block 128.
+extern "C" __global__ void __launch_bounds__(128)
+attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int ld,
+                int ring, int sink, const uint8_t* __restrict__ stg, int F, const int* __restrict__ sel, int kt, int ntiles,
+                bf16* __restrict__ out) {
+    const int tile = blockIdx.x, h = blockIdx.y, g = h / G;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int r0 = tile * PF_ROWS;
+    const int last = start + min(C, r0 + PF_ROWS) - 1;
+    const int Feff = max(F, sink);
+    const int nsink = sink / 16;
+    const int nfar = F > sink ? (sel ? kt : (F - sink) / 16) : 0;
+    const int ring0 = Feff / 16;
+    const int nring = max(last / 16 - ring0 + 1, 0);
+    const int nblk = nsink + nfar + nring;
+    const int* selt = sel ? sel + ((size_t)g * ntiles + tile) * kt : nullptr;
+    const bf16* kb = ck + (size_t)g * ld * D;
+    const bf16* vb = cv + (size_t)g * ld * D;
+
+    // Q de las 16 filas del warp en fragmentos A (bf16), escalada por log2(e)/sqrt(D)
+    const float qs = 1.4426950408889634f * 0.125f;
+    const int rA = r0 + warp * 16 + gid, rB = rA + 8;
+    const int posA = start + rA, posB = start + rB;
+    unsigned qa[4][4];
+    {
+        const float* qA = q_rot + ((size_t)h * C + min(rA, C - 1)) * D;
+        const float* qB = q_rot + ((size_t)h * C + min(rB, C - 1)) * D;
+        const float mA = rA < C ? qs : 0.f, mB = rB < C ? qs : 0.f;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const int c0 = kk * 16 + tig * 2;
+            qa[kk][0] = pack_bf16(qA[c0] * mA, qA[c0 + 1] * mA);
+            qa[kk][1] = pack_bf16(qB[c0] * mB, qB[c0 + 1] * mB);
+            qa[kk][2] = pack_bf16(qA[c0 + 8] * mA, qA[c0 + 9] * mA);
+            qa[kk][3] = pack_bf16(qB[c0 + 8] * mB, qB[c0 + 9] * mB);
+        }
+    }
+    float o[8][4];
+#pragma unroll
+    for (int n = 0; n < 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
+
+    __shared__ __align__(16) bf16 sK[64][PF_STR];
+    __shared__ __align__(16) bf16 sV[64][PF_STR];  // traspuesta: [dim][token]
+    __shared__ int spos[64];
+    
+
+    const int ltok = threadIdx.x >> 1, half = threadIdx.x & 1;  // carga: un token, 32 dims por hilo
+    for (int ib = 0; ib < nblk; ib += 4) {
+        {
+            const int vbk = ib + (ltok >> 4), ti = ltok & 15;
+            int pos = 0x7fffffff;
+            int kind = 0;  // 0 nada, 1 caché bf16, 2 tesela int8
+            int slot = 0, fb = 0;
+            if (vbk < nblk) {
+                int pb;
+                if (vbk < nsink) { pb = vbk; kind = 1; }
+                else if (vbk < nsink + nfar) {
+                    fb = selt ? selt[vbk - nsink] : vbk - nsink;
+                    pb = nsink + fb;
+                    kind = stg ? 2 : 1;
+                } else { pb = ring0 + (vbk - nsink - nfar); kind = 1; }
+                pos = pb * 16 + ti;
+                if (pos > last) { kind = 0; pos = 0x7fffffff; }
+                slot = ring ? ring_slot(pos, sink, ring) : pos;
+            }
+            const int d0 = half * 32;
+            if (kind == 1) {
+                const uint4* ks = reinterpret_cast<const uint4*>(kb + (size_t)slot * D + d0);
+                uint4* kd = reinterpret_cast<uint4*>(&sK[ltok][d0]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) kd[j] = ks[j];
+                const bf16* vs = vb + (size_t)slot * D + d0;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) sV[d0 + j][ltok] = vs[j];
+            } else if (kind == 2) {
+                const uint8_t* tl = stg + ((size_t)fb * NKV + g) * TILE_BYTES;
+                const float* tsc = reinterpret_cast<const float*>(tl + 2048);
+                const float kscale = tsc[ti], vscale = tsc[16 + ti];
+                const int8_t* kt8 = reinterpret_cast<const int8_t*>(tl);
+                const int8_t* vt8 = kt8 + 1024 + ti * D + d0;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    sK[ltok][d0 + j] = __float2bfloat16((float)kt8[(d0 + j) * 16 + ti] * kscale);
+                    sV[d0 + j][ltok] = __float2bfloat16((float)vt8[j] * vscale);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) { sK[ltok][d0 + j] = __float2bfloat16(0.f); sV[d0 + j][ltok] = __float2bfloat16(0.f); }
+            }
+            if (half == 0) spos[ltok] = pos;
+        }
+        __syncthreads();
+        // S = Q·Kᵀ (16 filas × 64 tokens por warp)
+        float s[8][4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const unsigned b0 = *reinterpret_cast<const unsigned*>(&sK[8 * j + gid][kk * 16 + tig * 2]);
+                const unsigned b1 = *reinterpret_cast<const unsigned*>(&sK[8 * j + gid][kk * 16 + tig * 2 + 8]);
+                mma16816(s[j], qa[kk], b0, b1);
+            }
+        }
+        // máscara causal + softmax online (base 2)
+        float mxA = -INFINITY, mxB = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p0 = spos[8 * j + tig * 2], p1 = spos[8 * j + tig * 2 + 1];
+            s[j][0] = p0 <= posA ? s[j][0] : -INFINITY;
+            s[j][1] = p1 <= posA ? s[j][1] : -INFINITY;
+            s[j][2] = p0 <= posB ? s[j][2] : -INFINITY;
+            s[j][3] = p1 <= posB ? s[j][3] : -INFINITY;
+            mxA = fmaxf(mxA, fmaxf(s[j][0], s[j][1]));
+            mxB = fmaxf(mxB, fmaxf(s[j][2], s[j][3]));
+        }
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 1));
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 1));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 2));
+        const float nA = fmaxf(mA, mxA), nB = fmaxf(mB, mxB);
+        const float uA = nA == -INFINITY ? 0.f : nA, uB = nB == -INFINITY ? 0.f : nB;
+        const float cA = mA == -INFINITY ? 0.f : exp2f(mA - uA), cB = mB == -INFINITY ? 0.f : exp2f(mB - uB);
+        mA = nA; mB = nB;
+        float sA = 0.f, sB = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            s[j][0] = exp2f(s[j][0] - uA); s[j][1] = exp2f(s[j][1] - uA);
+            s[j][2] = exp2f(s[j][2] - uB); s[j][3] = exp2f(s[j][3] - uB);
+            sA += s[j][0] + s[j][1];
+            sB += s[j][2] + s[j][3];
+        }
+        lA = lA * cA + sA;
+        lB = lB * cB + sB;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) { o[n][0] *= cA; o[n][1] *= cA; o[n][2] *= cB; o[n][3] *= cB; }
+        // O += P·V
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            unsigned pa[4];
+            pa[0] = pack_bf16(s[2 * kk][0], s[2 * kk][1]);
+            pa[1] = pack_bf16(s[2 * kk][2], s[2 * kk][3]);
+            pa[2] = pack_bf16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+            pa[3] = pack_bf16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const unsigned b0 = *reinterpret_cast<const unsigned*>(&sV[8 * n + gid][kk * 16 + tig * 2]);
+                const unsigned b1 = *reinterpret_cast<const unsigned*>(&sV[8 * n + gid][kk * 16 + tig * 2 + 8]);
+                mma16816(o[n], pa, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    lA += __shfl_xor_sync(0xffffffffu, lA, 1);
+    lA += __shfl_xor_sync(0xffffffffu, lA, 2);
+    lB += __shfl_xor_sync(0xffffffffu, lB, 1);
+    lB += __shfl_xor_sync(0xffffffffu, lB, 2);
+    const float iA = lA > 0.f ? 1.f / lA : 0.f, iB = lB > 0.f ? 1.f / lB : 0.f;
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int d = 8 * n + tig * 2;
+        if (rA < C) *reinterpret_cast<__nv_bfloat162*>(out + (size_t)rA * NQ * D + h * D + d) = __floats2bfloat162_rn(o[n][0] * iA, o[n][1] * iA);
+        if (rB < C) *reinterpret_cast<__nv_bfloat162*>(out + (size_t)rB * NQ * D + h * D + d) = __floats2bfloat162_rn(o[n][2] * iB, o[n][3] * iB);
+    }
 }

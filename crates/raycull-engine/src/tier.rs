@@ -16,8 +16,8 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Posiciones del anillo además del sumidero (≥ ventana + S − 1).
-pub const RING: usize = 2048;
+/// Posiciones del anillo además del sumidero: ≥ trozo de prefill + ventana + S − 1 (potencia de 2).
+pub const RING: usize = 4096;
 /// Bytes por tesela (bloque de 16 tokens, una unidad): Kᵀ[64][16] i8 | V[16][64] i8 | escK[16] f32 | escV[16] f32.
 pub const TILE: usize = 2 * 16 * 64 + 8 * 16;
 /// Cabecera del pedido (floats) antes de q.

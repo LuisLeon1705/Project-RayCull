@@ -209,11 +209,9 @@ radix_topk(const float* __restrict__ sc, int NB, int K, int* __restrict__ out_id
 // candidatos (≤ CMAX). Con empates masivos (más candidatos) recurre al radix. Salida con stride `kmax`.
 #define NBK 2048
 #define CMAX 2048
-extern "C" __global__ void __launch_bounds__(1024)
-radix_topk_dyn(const float* __restrict__ sc, const StepDyn* __restrict__ dyn, int* __restrict__ out_idx, unsigned* __restrict__ out_thr,
-               int kmax) {
-    if (!dyn->pruned) return;
-    const int NB = dyn->nb, K = dyn->K, qi = blockIdx.x;
+__device__ __forceinline__ void bucket_body(const float* __restrict__ sc, int NB, int K, int* __restrict__ out_idx,
+                                            unsigned* __restrict__ out_thr, int kmax) {
+    const int qi = blockIdx.x;
     const float* s = sc + (size_t)qi * NB;
     int* out = out_idx + (size_t)qi * kmax;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
@@ -298,6 +296,19 @@ radix_topk_dyn(const float* __restrict__ sc, const StepDyn* __restrict__ dyn, in
         if (r < need) out[K - need + r] = idx;
     }
     if (threadIdx.x == 0) out_thr[qi] = (unsigned)bstar;
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+radix_topk_dyn(const float* __restrict__ sc, const StepDyn* __restrict__ dyn, int* __restrict__ out_idx, unsigned* __restrict__ out_thr,
+               int kmax) {
+    if (!dyn->pruned) return;
+    bucket_body(sc, dyn->nb, dyn->K, out_idx, out_thr, kmax);
+}
+
+// Top-K exacto por filas (prefill disperso): fila r = sc[r·NB ..], salida out[r·kstride ..]. grid filas.
+extern "C" __global__ void __launch_bounds__(1024)
+bucket_topk_rows(const float* __restrict__ sc, int NB, int K, int* __restrict__ out_idx, unsigned* __restrict__ out_thr, int kstride) {
+    bucket_body(sc, NB, K, out_idx, out_thr, kstride);
 }
 
 // Relleno de códigos int8 aleatorios en [-127, 127].
@@ -771,5 +782,102 @@ tok_mlp2(const float* __restrict__ hid, const float* __restrict__ w2, long long 
         const size_t pos = (size_t)dyn->pos;
         *reinterpret_cast<uint2*>(codes + g * codes_g + pos * 8) = make_uint2(wx, wy);
         scales[g * scales_g + pos] = __float2half(sc);
+    }
+}
+
+// ----------------------------------------------------------------------------- prefill disperso
+// ψ de C consultas (16 por CTA): z[g][r][16] = ψ_g(q_pre del grupo g en la fila r). qpre [C][NQ][64].
+// grid (ceil(C/16), NKV), block 256.
+extern "C" __global__ void __launch_bounds__(256)
+tok_query_batch(const float* __restrict__ qpre, int C, const float* __restrict__ w1, long long w1_g, const float* __restrict__ b1,
+                const float* __restrict__ w2, long long w2_g, const float* __restrict__ b2, const float* __restrict__ mu,
+                const float* __restrict__ sd, long long mu_g, float* __restrict__ z) {
+    const int g = blockIdx.y, r0 = blockIdx.x * 16, nt = min(16, C - r0);
+    const float* W1 = w1 + g * w1_g;
+    const float* W2 = w2 + g * w2_g;
+    const float* MU = mu + g * mu_g;
+    const float* SD = sd + g * mu_g;
+    const int IN = GQ * HD;
+    __shared__ float xs[16][GQ * HD];
+    __shared__ float hs[16][HID];
+    for (int idx = threadIdx.x; idx < 16 * IN; idx += blockDim.x) {
+        const int t = idx / IN, i = idx % IN;
+        xs[t][i] = t < nt ? (qpre[((size_t)(r0 + t) * (NKVH * GQ) + g * GQ) * HD + i] - MU[i]) / SD[i] : 0.f;
+    }
+    __syncthreads();
+    {
+        const int j = threadIdx.x;
+        float acc[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) acc[t] = b1[g * HID + j];
+        for (int i = 0; i < IN; ++i) {
+            const float w = W1[(size_t)i * HID + j];
+#pragma unroll
+            for (int t = 0; t < 16; ++t) acc[t] += xs[t][i] * w;
+        }
+#pragma unroll
+        for (int t = 0; t < 16; ++t) hs[t][j] = gelu_erf(acc[t]);
+    }
+    __syncthreads();
+    const int t = threadIdx.x / DIDX, d = threadIdx.x % DIDX;
+    float c = b2[g * DIDX + d];
+    for (int j = 0; j < HID; ++j) c += hs[t][j] * W2[j * DIDX + d];
+    if (t < nt) z[((size_t)g * C + r0 + t) * DIDX + d] = c;
+}
+
+// Puntuación de los bloques lejanos para cada tesela de 64 consultas del trozo:
+// sc[g][tile][b] = max_{q ∈ tile} max_{t ∈ b} z_q·c_t (códigos int4 desde el sumidero, stride ld entre unidades).
+// Cada hilo desempaqueta los 16 códigos de su bloque una vez y recorre todas las consultas (z int8 en shared).
+// grid (ceil(nb/128), NKV), block 128.
+#define QMAXB 2048
+extern "C" __global__ void __launch_bounds__(128)
+tok_scores_tiles(const uint8_t* __restrict__ codes, const __half* __restrict__ scales, long long ld, const float* __restrict__ z,
+                 int C, int nb, float* __restrict__ sc) {
+    const int g = blockIdx.y;
+    __shared__ int zq[QMAXB][4];
+    __shared__ float zs[QMAXB];
+    for (int q = threadIdx.x; q < C; q += blockDim.x) {
+        const float* zp = z + ((size_t)g * C + q) * DIDX;
+        float am = 0.f;
+        for (int d = 0; d < DIDX; ++d) am = fmaxf(am, fabsf(zp[d]));
+        const float s = fmaxf(am, 1e-12f) / 127.f;
+        int w[4] = {0, 0, 0, 0};
+        for (int d = 0; d < DIDX; ++d) {  // mismo orden que los códigos int4: pares (lo) / impares (hi) por palabra
+            const int v = (int)rintf(zp[d] / s);
+            w[(d >> 3) * 2 + (d & 1)] |= (v & 0xFF) << (8 * ((d & 7) >> 1));
+        }
+        zq[q][0] = w[0]; zq[q][1] = w[1]; zq[q][2] = w[2]; zq[q][3] = w[3];
+        zs[q] = s;
+    }
+    __syncthreads();
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nb) return;
+    const size_t t0 = (size_t)g * ld + (size_t)b * S;
+    int cw[S][4];
+    float cs[S];
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+        const uint2 w = *reinterpret_cast<const uint2*>(codes + (t0 + t) * 8);
+        cw[t][0] = s4lo(w.x); cw[t][1] = s4hi(w.x); cw[t][2] = s4lo(w.y); cw[t][3] = s4hi(w.y);
+        cs[t] = __half2float(scales[t0 + t]);
+    }
+    const int ntiles = (C + 63) / 64;
+    for (int tile = 0; tile < ntiles; ++tile) {
+        float best = -FLT_MAX;
+        const int q1 = min(C, tile * 64 + 64);
+        for (int q = tile * 64; q < q1; ++q) {
+            const int z0 = zq[q][0], z1 = zq[q][1], z2 = zq[q][2], z3 = zq[q][3];
+            float bq = -FLT_MAX;
+#pragma unroll
+            for (int t = 0; t < S; ++t) {
+                int a = __dp4a(cw[t][0], z0, 0);
+                a = __dp4a(cw[t][1], z1, a);
+                a = __dp4a(cw[t][2], z2, a);
+                a = __dp4a(cw[t][3], z3, a);
+                bq = fmaxf(bq, (float)a * cs[t]);
+            }
+            best = fmaxf(best, bq * zs[q]);
+        }
+        sc[((size_t)g * ntiles + tile) * nb + b] = best;
     }
 }

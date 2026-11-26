@@ -2,10 +2,12 @@
 //!   raycull plan [--ctx=262144] [--flows=1]       presupuesto de VRAM/RAM y cota de tokens/s por preset
 //!   raycull load [--model=DIR]                     carga los pesos a VRAM y valida los nombres de tensores
 //!   raycull generate --ref=results/ref_N.json [--dense=1|--preset=P] [--mode=graph|eager|legacy] [--tier=1]
-//!   raycull tiercheck --ref=results/ref_N.json    sparse-all todo en VRAM frente a dos niveles (mismos tokens)
+//!   raycull compare --ref=results/ref_N.json [--a=vram:fp32] [--b=tier:fp32]   dos configuraciones con los mismos tokens
+//!                    (KV vram|tier : prefill fp32|dense|sparse; tiercheck = alias con los valores por defecto)
+//!   raycull longctx --file=py/data/long/niah_N_S.json [--prefill=sparse|dense] [--pkeep=0.05] [--vram=1] [--gen=24]
 //!   raycull bench [--ctx=a,b] [--configs=densa,sparse-all,tier] [--modes=legacy,graph] [--hot=32768]
 use raycull_cuda::{Gpu, Result};
-use raycull_engine::model::{Qwen2, TokIndexGpu};
+use raycull_engine::model::{PrefillMode, Qwen2, TokIndexGpu};
 use raycull_engine::tier::TierCfg;
 use raycull_engine::{config::ModelConfig, plan, weights, EngineConfig, Preset, QWEN05_MEMORY_LAYERS};
 use std::path::PathBuf;
@@ -41,6 +43,20 @@ fn tier_report(q: &Qwen2, before: [u64; 7]) -> String {
     let nl = d[4].max(1) as f64;
     format!("aciertos {:.1} % · fallos a CPU {:.0}/capa · promovidos {:.0}/capa · CPU {:.0} µs/capa (pedido+LRU {:.0}, atención {:.0})",
         100.0 * d[0] as f64 / sel as f64, d[1] as f64 / nl, d[2] as f64 / nl, d[3] as f64 / 1e3 / nl, d[6] as f64 / 1e3 / nl, d[5] as f64 / 1e3 / nl)
+}
+
+/// Factor YaRN para un contexto total de n tokens (mismo criterio que py/day2.py).
+fn yarn_for(n: usize) -> f64 {
+    if n <= 32768 { 1.0 } else { 2f64.powi((usize::BITS - ((n - 1) / 32768).leading_zeros()) as i32) }
+}
+
+/// Cifras (tokens 15..24 de Qwen) de una secuencia generada.
+fn digits(toks: &[u32]) -> String {
+    toks.iter().filter(|&&t| (15..=24).contains(&t)).map(|&t| char::from(b'0' + (t - 15) as u8)).collect()
+}
+
+fn read_ids(v: &serde_json::Value) -> Vec<u32> {
+    v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
 }
 
 fn gib(b: f64) -> f64 {
@@ -120,14 +136,16 @@ fn real_main() -> Result<()> {
             if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
             let keep = ecfg.keep;
             let mode = arg(&args, "mode").unwrap_or_else(|| "graph".into());
-            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, 512)?;
+            let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Dense);
+            let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
+            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, 2048)?;
             q.use_graph = mode == "graph";
             if arg(&args, "dense").is_none() {
-                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 512, keep)?);
+                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 2048, keep)?);
             }
             let (free1, _) = gpu.mem_info()?;
             let t0 = std::time::Instant::now();
-            let mut next = q.prefill(&ids)?;
+            let (mut next, _) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
             let t_pre = t0.elapsed().as_secs_f64();
             let logits = q.read_logits()?;
             let mut idx: Vec<usize> = (0..logits.len()).collect();
@@ -160,24 +178,35 @@ fn real_main() -> Result<()> {
                 println!("tokens: {got:?}");
             }
         }
-        "tiercheck" => {
-            // Mismos tokens (continuación de PyTorch, forzada) en sparse-all todo en VRAM y en dos niveles:
-            // coincidencia del argmax y diferencia de logits paso a paso.
+        "compare" | "tiercheck" => {
+            // Dos configuraciones con los mismos tokens (continuación de PyTorch, forzada): coincidencia del
+            // argmax, KL y diferencia de logits paso a paso. Configuración = "vram|tier:fp32|dense|sparse".
             let refp = arg(&args, "ref").ok_or("falta --ref=results/ref_N.json")?;
             let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&refp)?)?;
-            let ids: Vec<u32> = r["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
-            let want: Vec<u32> = r["gen"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+            let ids = read_ids(&r["ids"]);
+            let want = read_ids(&r["gen"]);
             let gpu = Gpu::new(0)?;
             let nmax = (ids.len() + 64).div_ceil(64) * 64;
+            let cfgs = [arg(&args, "a").unwrap_or_else(|| "vram:fp32".into()), arg(&args, "b").unwrap_or_else(|| "tier:fp32".into())];
             let mut runs: Vec<(Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
-            for tiered in [false, true] {
-                let mut ecfg = EngineConfig::preset(Preset::SparseAll, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            for cfg in &cfgs {
+                let (kv, pm) = cfg.split_once(':').ok_or("configuración: kv:prefill")?;
+                let tiered = kv == "tier";
+                let pmode = PrefillMode::parse(pm).ok_or("prefill: fp32|dense|sparse")?;
+                let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::SparseAll);
+                let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
                 if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
                 let keep = ecfg.keep;
-                let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, 512)?;
-                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 512, keep)?);
-                let first = q.prefill(&ids)?;
-                if tiered {
+                let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
+                // con dos niveles y prefill de tensor cores el KV va directo al anillo + arena (sin caché completa)
+                let native = tiered && pmode != PrefillMode::Fp32;
+                let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 2048, !native)?;
+                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 2048, keep)?);
+                if native {
+                    q.enable_tier(&gpu, tier_cfg(&args), None)?;
+                }
+                let (first, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
+                if tiered && !native {
                     q.enable_tier(&gpu, tier_cfg(&args), Some(ids.len()))?;
                 }
                 let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
@@ -186,9 +215,8 @@ fn real_main() -> Result<()> {
                     toks.push(q.step(want[i], ids.len() + i)?);
                     logits.push(q.read_logits()?);
                 }
-                if tiered {
-                    println!("dos niveles: {}", tier_report(&q, st0));
-                }
+                println!("{cfg:<14} prefill {:.2} s ({:.0} tok/s, lejano atendido {:.1} %) {}", ps.seconds, ps.tokens as f64 / ps.seconds,
+                    100.0 * ps.far_kept, if tiered { tier_report(&q, st0) } else { String::new() });
                 runs.push((toks, logits));
             }
             let (a, b) = (&runs[0], &runs[1]);
@@ -214,9 +242,57 @@ fn real_main() -> Result<()> {
             let n = a.1.len() as f64;
             println!("{} tokens de prompt · argmax igual en {same}/{} pasos (continuación forzada) · |Δlogit| máx {maxd:.3} (en el top-1: {maxtop:.3})",
                 ids.len(), a.0.len());
-            println!("KL(VRAM‖dos niveles) media {:.5} nats · ΔNLL del token de referencia {:+.4} nats/token", kl / n, dnll / n);
-            println!("todo en VRAM : {:?}", a.0);
-            println!("dos niveles  : {:?}", b.0);
+            println!("KL(A‖B) media {:.5} nats · ΔNLL del token de referencia (B − A) {:+.4} nats/token", kl / n, dnll / n);
+            println!("A {:<12}: {:?}", cfgs[0], a.0);
+            println!("B {:<12}: {:?}", cfgs[1], b.0);
+        }
+        "longctx" => {
+            // Ingesta de un documento largo de texto real (py/long_prompt.py) y generación voraz con dos niveles.
+            let file = arg(&args, "file").ok_or("falta --file=py/data/long/niah_N_S.json")?;
+            let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let ids = read_ids(&r["ids"]);
+            let answer = r["answer"].as_str().unwrap_or("").to_string();
+            let ngen: usize = arg(&args, "gen").and_then(|v| v.parse().ok()).unwrap_or(24);
+            let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Sparse);
+            let dense = arg(&args, "dense").is_some();
+            let tiered = arg(&args, "vram").is_none() && !dense;
+            let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::SparseAll);
+            let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            if dense {
+                ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
+            }
+            if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
+            let keep = ecfg.keep;
+            let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
+            let gpu = Gpu::new(0)?;
+            let nmax = (ids.len() + ngen + 64).div_ceil(64) * 64;
+            let (free0, _) = gpu.mem_info()?;
+            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 2048, !tiered)?;
+            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok()).unwrap_or_else(|| yarn_for(ids.len()));
+            q.set_yarn(yarn)?;
+            q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 2048, keep)?);
+            if tiered {
+                q.enable_tier(&gpu, tier_cfg(&args), None)?;
+            }
+            let (free1, _) = gpu.mem_info()?;
+            let (mut next, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
+            let (free2, _) = gpu.mem_info()?;
+            println!("{} tokens (aguja en {:.0} %) · YaRN ×{} · prefill {:?} {:.1} s ({:.0} tok/s, lejano atendido {:.1} %) · VRAM {:.2} GiB (máx. en ingesta {:.2}) · RAM {:.2} GiB",
+                ids.len(), 100.0 * r["depth"].as_f64().unwrap_or(0.0), yarn, pmode, ps.seconds,
+                ps.tokens as f64 / ps.seconds, 100.0 * ps.far_kept, gib((free0 - free1) as f64), gib((free0 - free2) as f64),
+                gib(q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0)));
+            let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
+            let mut got = vec![next];
+            let t1 = std::time::Instant::now();
+            for i in 0..ngen - 1 {
+                next = q.step(next, ids.len() + i)?;
+                got.push(next);
+            }
+            let dt = t1.elapsed().as_secs_f64();
+            let d = digits(&got);
+            println!("decode {:.1} tok/s · {}", (ngen - 1) as f64 / dt, tier_report(&q, st0));
+            println!("respuesta esperada {answer} · cifras generadas {d:?} · {}", if d.starts_with(&answer) { "RECUPERADA" } else { "fallo" });
+            println!("tokens: {got:?}");
         }
         "bench" => {
             // Velocidad de decode a contexto largo con KV sintético (sin prefill).

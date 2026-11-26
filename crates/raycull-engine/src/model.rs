@@ -11,6 +11,8 @@ use safetensors::SafeTensors;
 use std::path::Path;
 
 mod decode;
+mod prefill;
+pub use prefill::{PrefillMode, PrefillStats};
 
 pub struct LayerW {
     pub wqkv: DevBuf,
@@ -40,6 +42,7 @@ struct Kern {
     reduce_tier: Func,
     promote: Func,
     migrate: Func,
+    prefill_tc: Func,
 }
 
 /// Índice por token en GPU (pesos exportados por `py/phase1.py export-tok`, formato raycull-tokidx-v1).
@@ -50,7 +53,7 @@ pub struct TokIndexGpu {
     scales: DevBuf, // [Lidx][NKV][Nmax] f16
     carry: DevBuf,  // [Lidx][NKV][64] f32 (k pre-RoPE del token anterior al trozo)
     kpre: DevBuf,   // [cmax][NKV][64]
-    qpre: DevBuf,   // [NQ][64] (solo decode)
+    qpre: DevBuf,   // [cmax][NQ][64] (decode: fila 0; prefill disperso: el trozo)
     z: DevBuf,      // [NKV][16]
     bs: DevBuf,     // [NKV][Nmax/16]
     sel: DevBuf,    // [NKV][kmax]
@@ -64,6 +67,9 @@ pub struct TokIndexGpu {
     f_mlp1: Func,
     f_mlp2: Func,
     hid: DevBuf, // [NKV][256] capa oculta de φ/ψ (decode)
+    f_qbatch: Func,
+    f_tscore: Func,
+    f_toprows: Func,
 }
 
 impl TokIndexGpu {
@@ -89,7 +95,7 @@ impl TokIndexGpu {
             scales: gpu.alloc(li * 2 * nmax * 2)?,
             carry: gpu.alloc(li * 2 * 64 * 4)?,
             kpre: gpu.alloc(cmax * 2 * 64 * 4)?,
-            qpre: gpu.alloc(14 * 64 * 4)?,
+            qpre: gpu.alloc(cmax.max(1) * 14 * 64 * 4)?,
             z: gpu.alloc(2 * 16 * 4)?,
             bs: gpu.alloc(2 * (nmax / 16) * 4)?,
             sel: gpu.alloc(2 * kmax * 4)?,
@@ -103,6 +109,9 @@ impl TokIndexGpu {
             f_mlp1: m.func("tok_mlp1")?,
             f_mlp2: m.func("tok_mlp2")?,
             hid: gpu.alloc(2 * 256 * 4)?,
+            f_qbatch: m.func("tok_query_batch")?,
+            f_tscore: m.func("tok_scores_tiles")?,
+            f_toprows: m.func("bucket_topk_rows")?,
             layers,
             w,
         })
@@ -164,6 +173,7 @@ pub struct Qwen2 {
     // ---- KV de dos niveles (E5)
     pub tier: Option<Tier>,
     tier_layer: Vec<Option<usize>>,
+    pf: Option<prefill::PrefillBufs>,
 }
 
 fn bytes<'a>(st: &'a SafeTensors, name: &str) -> Result<&'a [u8]> {
@@ -229,6 +239,7 @@ impl Qwen2 {
             reduce_tier: m.func("attn_reduce_tier")?,
             promote: m.func("tier_promote")?,
             migrate: m.func("tier_migrate")?,
+            prefill_tc: m.func("attn_prefill_tc")?,
         };
         let stream = Stream::new()?;
         let blas = Blas::new(&stream)?;
@@ -259,6 +270,7 @@ impl Qwen2 {
             ev_join: Event::new(false)?,
             tier: None,
             tier_layer: vec![None; nl],
+            pf: None,
             inv_freq: gpu.alloc(32 * 4)?,
             ids: gpu.alloc(cmax * 4)?,
             x: gpu.alloc(cmax * h * 4)?,
@@ -364,7 +376,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (c as u32, (nq + 4) as u32, 1), (64, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, nmax_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           null, 0i32, 0i32, null, 0i32, 0i32])?;
+                           null, 0i32, 0i32, null, 0i32, 0i32, 0i32])?;
             }
             if let (Some(ix), Some(li)) = (&self.index, li) {
                 // códigos int4 de los tokens nuevos (ambas cabezas) y arrastre de k_{t-1}

@@ -1,0 +1,26 @@
+== 262144 sparse
+262144 tokens (aguja en 82 %) · YaRN ×8 · prefill Sparse 20.9 s (12543 tok/s, lejano atendido 5.0 %) · VRAM 2.15 GiB (máx. en ingesta 2.30) · RAM 1.59 GiB
+decode 118.2 tok/s · aciertos 69.3 % · fallos a CPU 501/capa · promovidos 329/capa · CPU 88 µs/capa (pedido+LRU 17, atención 70)
+respuesta esperada 9524198 · cifras generadas "9524198" · RECUPERADA
+tokens: [220, 24, 20, 17, 19, 16, 24, 23, 382, 14582, 25, 3555, 374, 279, 15659, 315, 279, 3364, 911, 279, 330, 16154, 11, 13392, 88, 5562, 1, 5267, 16141, 25, 576, 15659]
+== 262144 dense
+262144 tokens (aguja en 82 %) · YaRN ×8 · prefill Dense 134.3 s (1953 tok/s, lejano atendido 100.0 %) · VRAM 2.15 GiB (máx. en ingesta 2.30) · RAM 1.59 GiB
+decode 93.7 tok/s · aciertos 65.0 % · fallos a CPU 572/capa · promovidos 357/capa · CPU 146 µs/capa (pedido+LRU 36, atención 109)
+respuesta esperada 9524198 · cifras generadas "9527" · fallo
+tokens: [220, 24, 20, 17, 22, 271, 3966, 1899, 11, 264, 2632, 8171, 6941, 9354, 1730, 264, 2409, 3745, 13, 1084, 572, 1602, 2409, 323, 1602, 3281, 13, 9354, 4829, 311, 1787, 432]
+== 524288 sparse
+524288 tokens (aguja en 17 %) · YaRN ×16 · prefill Sparse 59.6 s (8790 tok/s, lejano atendido 5.0 %) · VRAM 2.28 GiB (máx. en ingesta 2.56) · RAM 3.19 GiB
+decode 66.5 tok/s · aciertos 61.4 % · fallos a CPU 1263/capa · promovidos 428/capa · CPU 264 µs/capa (pedido+LRU 59, atención 204)
+respuesta esperada 6084608 · cifras generadas "11111111111" · fallo
+tokens: [220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16, 11, 220, 16]
+== 524288 densa completa (VRAM, bf16)
+524288 tokens (aguja en 17 %) · YaRN ×16 · prefill Dense 1029.7 s (509 tok/s, lejano atendido 100.0 %) · VRAM 6.95 GiB (máx. en ingesta 6.95) · RAM 0.00 GiB
+decode 9.0 tok/s · 
+respuesta esperada 6084608 · cifras generadas "1000000000000" · fallo
+tokens: [220, 16, 15, 15, 15, 15, 11, 15, 15, 15, 15, 15, 11, 15, 15, 15]
+== 524288 densa completa (VRAM, bf16)
+524288 tokens (aguja en 17 %) · YaRN ×16 · prefill Dense 1029.7 s (509 tok/s, lejano atendido 100.0 %) · VRAM 6.95 GiB (máx. en ingesta 6.95) · RAM 0.00 GiB
+decode 9.0 tok/s · 
+respuesta esperada 6084608 · cifras generadas "1000000000000" · fallo
+tokens: [220, 16, 15, 15, 15, 15, 11, 15, 15, 15, 15, 15, 11, 15, 15, 15]
+
