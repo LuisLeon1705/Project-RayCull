@@ -6,6 +6,7 @@ Sirve de referencia para raycull-engine y de profesor para entrenar los índices
 La caché KV de todas las capas se queda en la GPU (57 KB/token en el 7B: ~0,9 GB a 16K).
 """
 import json
+import math
 import os
 
 import torch
@@ -70,6 +71,12 @@ class BigQwen2:
             self.lm = dq("lm_head")
         self.set_yarn(1.0)
         self.k = self.v = None
+        self.dca = None  # (L = chunk_size - local_size, chunk_size, orig) de Dual Chunk Attention
+        self.n_total = 0
+
+    def set_dca(self, chunk_size: int, local_size: int, orig: int = 0):
+        """Dual Chunk Attention como en vLLM (v0.10.1, dual_chunk_rope.py / dual_chunk_flash_attn.py)."""
+        self.dca = (chunk_size - local_size, chunk_size, orig)
 
     def _dev(self, v):
         if isinstance(v, tuple):
@@ -85,11 +92,51 @@ class BigQwen2:
         return n * w.to(x.device)
 
     def _rope(self, x, pos):
-        f = pos[:, None].float() * self.inv_freq[None]
+        f = pos.reshape(-1)[:, None].float() * self.inv_freq[None]
         emb = torch.cat([f, f], -1)
         cos, sin = emb.cos() * self.att, emb.sin() * self.att
         x1, x2 = x[..., : self.hd // 2], x[..., self.hd // 2:]
         return (x.float() * cos + torch.cat([-x2, x1], -1).float() * sin).to(torch.bfloat16)
+
+    @torch.no_grad()
+    def _dca_attn(self, q_pre, K, V, start, C, rows=512):
+        """Atención con Dual Chunk Attention para las consultas [start, start+C) (todas en un mismo trozo de L):
+        intra (mismo trozo, causal, q en pos mod L), succ (trozo anterior, q en min(pos mod L + L, cs)) e inter
+        (anteriores, q en cs); se fusionan por log-sum-exp. Temperatura max(1, 0,1·ln(n/orig)+1) si orig > 0."""
+        L_, cs, orig = self.dca
+        dev, nq, nkv, hd = self.device, self.nq, self.nkv, self.hd
+        G = nq // nkv
+        pos = torch.arange(start, start + C, device=dev)
+        pm = pos % L_
+        temp = max(1.0, 0.1 * math.log(self.n_total / orig) + 1.0) if orig > 0 else 1.0
+        qv = [self._rope(q_pre, pm), self._rope(q_pre, torch.clamp(pm + L_, max=cs)), self._rope(q_pre, torch.full_like(pm, cs))]
+        cq = start // L_
+        P = cq * L_
+        regions = [(0, P, start + C, True)]
+        if cq >= 1:
+            regions.append((1, P - L_, P, False))
+        if cq >= 2:
+            regions.append((2, 0, P - L_, False))
+        out = torch.empty(nq, C, hd, device=dev)
+        sc = temp / hd ** 0.5
+        for g in range(nkv):
+            for r0 in range(0, C, rows):
+                r1 = min(C, r0 + rows)
+                parts = []
+                for v, k0, k1, causal in regions:
+                    q = qv[v][g * G:(g + 1) * G, r0:r1].float() * sc  # [G, R, hd]
+                    s = torch.einsum("grd,nd->grn", q, K[g, k0:k1].float())
+                    if causal:
+                        kp = torch.arange(k0, k1, device=dev)
+                        s = s.masked_fill(kp[None, None, :] > pos[r0:r1][None, :, None], -float("inf"))
+                    m = s.amax(-1, keepdim=True)
+                    p = torch.exp(s - m)
+                    parts.append((m, p.sum(-1, keepdim=True), torch.einsum("grn,nd->grd", p, V[g, k0:k1].float())))
+                M = torch.stack([x[0] for x in parts]).amax(0)
+                num = sum(torch.exp(x[0] - M) * x[2] for x in parts)
+                den = sum(torch.exp(x[0] - M) * x[1] for x in parts)
+                out[g * G:(g + 1) * G, r0:r1] = num / den
+        return out.to(torch.bfloat16).transpose(0, 1).reshape(C, nq * hd), qv[0]
 
     def alloc(self, n):
         shape = (self.L, self.nkv, n, self.hd)
@@ -112,17 +159,23 @@ class BigQwen2:
             q, k, v = qkv.split([nq * hd, nkv * hd, nkv * hd], -1)
             q_pre = q.view(C, nq, hd).transpose(0, 1)
             k_pre = k.view(C, nkv, hd).transpose(0, 1)
-            qr, kr = self._rope(q_pre, pos), self._rope(k_pre, pos)
+            if self.dca is None:
+                qr, kr = self._rope(q_pre, pos), self._rope(k_pre, pos)
+            else:
+                qr, kr = None, self._rope(k_pre, pos % self.dca[0])
             self.k[l, :, start:start + C] = kr
             self.v[l, :, start:start + C] = v.view(C, nkv, hd).transpose(0, 1)
             K, V = self.k[l, :, : start + C], self.v[l, :, : start + C]
-            outs = []
-            for c0 in range(0, C, chunk_attn):
-                c1 = min(C, c0 + chunk_attn)
-                mask = torch.arange(start + C, device=dev)[None, :] <= (start + torch.arange(c0, c1, device=dev))[:, None]
-                outs.append(F.scaled_dot_product_attention(qr[:, c0:c1][None], K[None], V[None], attn_mask=mask[None, None],
-                                                           enable_gqa=True)[0])
-            o = torch.cat(outs, 1).transpose(0, 1).reshape(C, nq * hd)
+            if self.dca is None:
+                outs = []
+                for c0 in range(0, C, chunk_attn):
+                    c1 = min(C, c0 + chunk_attn)
+                    mask = torch.arange(start + C, device=dev)[None, :] <= (start + torch.arange(c0, c1, device=dev))[:, None]
+                    outs.append(F.scaled_dot_product_attention(qr[:, c0:c1][None], K[None], V[None], attn_mask=mask[None, None],
+                                                               enable_gqa=True)[0])
+                o = torch.cat(outs, 1).transpose(0, 1).reshape(C, nq * hd)
+            else:
+                o, qr = self._dca_attn(q_pre, K, V, start, C)
             if hook is not None:
                 hook(l, q_pre, k_pre, qr, K, V)
             x = x + (o @ g["o"].T).float()
@@ -145,6 +198,7 @@ class BigQwen2:
     @torch.no_grad()
     def generate(self, ids: list[int], steps: int, chunk: int = 2048):
         n = len(ids)
+        self.n_total = n
         self.alloc(n + steps + 8)
         t = torch.tensor(ids)
         for s in range(0, n, chunk):
@@ -152,6 +206,7 @@ class BigQwen2:
         top = torch.topk(logits, 5)
         out = [int(logits.argmax())]
         for i in range(steps - 1):
+            self.n_total = n + i + 1
             logits = self.forward(torch.tensor([out[-1]]), n + i)
             out.append(int(logits.argmax()))
         return out, [[int(i), float(v)] for v, i in zip(top.values, top.indices)]

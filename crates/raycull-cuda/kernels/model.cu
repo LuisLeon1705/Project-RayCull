@@ -88,12 +88,19 @@ __device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos
     float am = wm[0];
 #pragma unroll
     for (int w = 1; w < D / 32; ++w) am = fmaxf(am, wm[w]);
-    const float sc = fmaxf(am, 1e-8f) / 127.f;
     uint8_t* t = arena + ((size_t)((pos - apos0) >> 4) * nu + u) * TILE_BYTES;
     const int tt = pos & 15;
-    // K traspuesta [canal][token]; V por filas [token][canal]
-    reinterpret_cast<int8_t*>(t)[isv ? TILE_V + tt * D + threadIdx.x : threadIdx.x * 16 + tt] = (int8_t)rintf(v / sc);
-    if (threadIdx.x == 0) reinterpret_cast<float*>(t + TILE_SC)[isv * 16 + tt] = sc;
+    if (!isv) {  // K int8 traspuesta [canal][token]
+        const float sc = fmaxf(am, 1e-8f) / 127.f;
+        reinterpret_cast<int8_t*>(t)[threadIdx.x * 16 + tt] = (int8_t)rintf(v / sc);
+        if (threadIdx.x == 0) reinterpret_cast<__half*>(t + TILE_SC)[tt] = __float2half(sc);
+    } else {     // V int4 por filas [token][canal/2]
+        const float sc = fmaxf(am, 1e-8f) / 7.f;
+        const int q = (int)fminf(fmaxf(rintf(v / sc), -7.f), 7.f);
+        const int qn = __shfl_down_sync(0xffffffffu, q, 1);
+        if ((threadIdx.x & 1) == 0) t[TILE_V + tt * (D / 2) + (threadIdx.x >> 1)] = (uint8_t)((q & 0xF) | ((qn & 0xF) << 4));
+        if (threadIdx.x == 0) reinterpret_cast<__half*>(t + TILE_SC)[16 + tt] = __float2half(sc);
+    }
 }
 
 // ---------------------------------------------------------------- QKV: sesgo + RoPE (+YaRN) + escritura en caché
@@ -108,7 +115,7 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
                                     float att, int C, int start, int Nmax, float* __restrict__ q_rot, bf16* __restrict__ ck,
                                     bf16* __restrict__ cv, float* __restrict__ q_pre, float* __restrict__ k_pre,
                                     const StepDyn* __restrict__ dyn, int ring, int sink, uint8_t* __restrict__ arena, int nu, int u0,
-                                    int apos0) {
+                                    int apos0, int dca_L, int dca_cs, float qtemp) {
     const int r = blockIdx.x, h = blockIdx.y, i = threadIdx.x;  // h: 0..13 q, 14..15 k, 16..17 v
     if (dyn) start = dyn->pos;
     const int col = h * D + i;
@@ -126,16 +133,29 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
     __syncthreads();
     // ángulo en fp32 como PyTorch, coseno/seno exactos en doble: con --use_fast_math cosf/sinf son __cosf/__sinf,
     // que pierden precisión con ángulos grandes (posición × inv_freq llega a ~1e5–1e6 rad en contexto largo)
-    const float ang = (float)pos * inv_freq[i & (D / 2 - 1)];
-    double sd, cd;
-    sincos((double)ang, &sd, &cd);
-    const float c = (float)cd * att, s = (float)sd * att;
+    const float inv = inv_freq[i & (D / 2 - 1)];
     const float rot = i < D / 2 ? -sx[i + D / 2] : sx[i - D / 2];
-    const float y = x * c + rot * s;
+    auto rope = [&](int p) {
+        double sd, cd;
+        sincos((double)((float)p * inv), &sd, &cd);
+        return x * ((float)cd * att) + rot * ((float)sd * att);
+    };
     if (h < NQ) {
-        q_rot[((size_t)h * C + r) * D + i] = y;
+        // Dual Chunk Attention (vLLM): variantes de q para las claves del mismo trozo, del anterior y de los demás,
+        // en q_rot [3][NQ][C][D]; la temperatura escala las tres
+        if (dyn && dca_L) qtemp = dyn->qscale;
+        if (dca_L) {
+            const int pm = pos % dca_L;
+            const size_t vs = (size_t)NQ * C * D, o = ((size_t)h * C + r) * D + i;
+            q_rot[o] = rope(pm) * qtemp;
+            q_rot[vs + o] = rope(min(pm + dca_L, dca_cs)) * qtemp;
+            q_rot[2 * vs + o] = rope(dca_cs) * qtemp;
+        } else {
+            q_rot[((size_t)h * C + r) * D + i] = rope(pos) * qtemp;
+        }
         if (q_pre) q_pre[((size_t)r * NQ + h) * D + i] = x;
     } else {
+        const float y = rope(dca_L ? pos % dca_L : pos);
         ck[((size_t)(h - NQ) * Nmax + slot) * D + i] = __float2bfloat16(y);
         if (k_pre) k_pre[((size_t)r * NKV + (h - NQ)) * D + i] = x;
         if (arena) arena_put(arena, nu, u0 + h - NQ, pos, y, 0, apos0);
@@ -197,8 +217,9 @@ attn_prefill(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const
 template <class RowF>
 __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax,
                                             int ntok, int tok_per_split, float* __restrict__ pm, float* __restrict__ pl,
-                                            float* __restrict__ pacc, RowF row) {
-    const int split = blockIdx.x, g = blockIdx.y, splits = gridDim.x;
+                                            float* __restrict__ pacc, RowF row, int split_off = 0, int split_stride = 0) {
+    const int split = blockIdx.x, g = blockIdx.y;
+    const int splits = split_stride ? split_stride : gridDim.x;  // stride de los parciales (todos los pases)
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const float sc = rsqrtf((float)D);
     float qv[G][PL], m[G], l[G], ac[G][PL];
@@ -216,6 +237,7 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
     const bf16* vb = cv + (size_t)g * Nmax * D + PL * lane;
     for (int i = w0; i < w1; ++i) {
         const int t = row(i);
+        if (t < 0) continue;  // token fuera de la región de este pase (uniforme en el warp)
         float kx[PL], vx[PL];
 #pragma unroll
         for (int e = 0; e < PL; e += 2) {
@@ -263,7 +285,7 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
             L += sl[w][j] * e;
             A += sa[w][j][d] * e;
         }
-        const size_t o = (size_t)(g * G + j) * splits + split;
+        const size_t o = (size_t)(g * G + j) * splits + split_off + split;
         pacc[o * D + d] = A;
         if (d == 0) { pm[o] = M; pl[o] = L; }
     }
@@ -281,24 +303,33 @@ attn_decode(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const 
 // sumidero [0, sink) + bloques blist[g][0..nb) (fila = badd + 16·blist + desplazamiento) + región local
 // [local0, t]. Con ring > 0 la región local está en un anillo. Sin poda (o blist nulo, capa densa): 0..t.
 // nb = nblk[g] si no es nulo, si no dyn->K. grid (splits, NKV), block 128.
+// Dual Chunk Attention: con region ≥ 0 solo atiende las claves de esa región (dca_region con trozos de dca_L) y
+// escribe sus parciales en [split_off, split_off + gridDim.x) de un total de split_stride; q_rot es la variante de
+// la región. bpos (si no es nulo) da el bloque lejano de cada entrada de blist cuando blist guarda ranuras calientes.
 extern "C" __global__ void __launch_bounds__(128)
 attn_decode_blk(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax,
                 const int* __restrict__ blist, int bstride, const int* __restrict__ nblk, int badd, int sink, int ring,
-                const StepDyn* __restrict__ dyn, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+                const StepDyn* __restrict__ dyn, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
+                int region, int dca_L, const int* __restrict__ bpos, int split_off, int split_stride) {
     const int g = blockIdx.y, t = dyn->pos;
     const bool pr = blist && dyn->pruned;
     const int nbk = pr ? (nblk ? nblk[g] : dyn->K) : 0, local0 = pr ? dyn->local0 : 0;
     const int ntok = pr ? sink + nbk * 16 + t - local0 + 1 : t + 1;
     const int tps = max((ntok + gridDim.x - 1) / gridDim.x, 64);
     const int* bl = blist ? blist + (size_t)g * bstride : nullptr;
+    const int* bp = bpos ? bpos + (size_t)g * bstride : bl;
+    auto keep = [&](int p) { return region < 0 || dca_region(t, p, dca_L) == region; };
     decode_core(q_rot, ck, cv, Nmax, ntok, tps, pm, pl, pacc, [&](int i) {
-        if (!pr) return ring ? ring_slot(i, sink, ring) : i;
-        if (i < sink) return i;
+        if (!pr) return keep(i) ? (ring ? ring_slot(i, sink, ring) : i) : -1;
+        if (i < sink) return keep(i) ? i : -1;
         const int j = i - sink;
-        if (j < nbk * 16) return badd + bl[j >> 4] * 16 + (j & 15);
+        if (j < nbk * 16) {
+            if (!keep(sink + bp[j >> 4] * 16)) return -1;
+            return badd + bl[j >> 4] * 16 + (j & 15);
+        }
         const int p = local0 + j - nbk * 16;
-        return ring ? ring_slot(p, sink, ring) : p;
-    });
+        return keep(p) ? (ring ? ring_slot(p, sink, ring) : p) : -1;
+    }, split_off, split_stride);
 }
 
 // Fusiona los trozos: grid NQ, block D. out bf16 [1, NQ·D]; lse f32 [NQ].
@@ -334,18 +365,20 @@ extern "C" __global__ void build_toklist(const int* __restrict__ sel, int K, int
 // =====================================================================================================
 
 // Lee (token, pos, seq) de memoria host mapeada y calcula los parámetros del paso. 1 hilo.
+// K = kfix bloques fijos por cabeza KV si kfix > 0; si no, la fracción `keep` de los bloques lejanos.
 extern "C" __global__ void step_setup(const volatile int* __restrict__ in, int W, int S, int sink, double keep, int kmax,
-                                      StepDyn* __restrict__ dyn, int* __restrict__ ids) {
+                                      StepDyn* __restrict__ dyn, int* __restrict__ ids, int kfix, int temp_orig) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     const int token = in[0], t = in[1], seq = in[2];
     const int local0 = (max(t + 1 - W, 0) / S) * S;
     const int pr = local0 > sink;
     const int nfar = pr ? local0 - sink : 0, nb = nfar / S;
     int K = 0;
-    if (pr) K = min(max((int)floor(nb * keep + 0.5), 1), min(nb, kmax));
+    if (pr) K = min(kfix > 0 ? kfix : max((int)floor(nb * keep + 0.5), 1), min(nb, kmax));
     dyn->pos = t; dyn->token = token; dyn->seq = seq; dyn->pruned = pr; dyn->local0 = local0;
     dyn->nfar = nfar; dyn->nb = nb; dyn->K = K;
     dyn->ntok_dense[0] = dyn->ntok_dense[1] = t + 1;
+    dyn->qscale = temp_orig > 0 ? fmaxf(1.f, 0.1f * logf((float)(t + 1) / (float)temp_orig) + 1.f) : 1.f;
     ids[0] = token;
 }
 
@@ -365,10 +398,13 @@ extern "C" __global__ void step_finish(const int* __restrict__ amax, const StepD
 extern "C" __global__ void __launch_bounds__(1024)
 tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const int* __restrict__ blk2slot, int nbmax,
           const float* __restrict__ q_rot, float* __restrict__ req, int kmax, volatile int* __restrict__ req_flag,
-          int* __restrict__ hlist, int* __restrict__ nh) {
+          int* __restrict__ hlist, int* __restrict__ nh, int nqv) {
+    // pedido: [0] K, [1] t, [2] nº de variantes de q; q_rot [nqv][NQ][D]; selección [NKV][kmax]
+    // hlist [NKV][kmax] ranuras calientes y, a continuación, hblk [NKV][kmax] sus bloques (para DCA)
     const int K = dyn->pruned ? dyn->K : 0;
     int* reqi = reinterpret_cast<int*>(req);
-    for (int i = threadIdx.x; i < NQ * D; i += blockDim.x) req[16 + i] = q_rot[i];
+    int* hblk = hlist + NKV * kmax;
+    for (int i = threadIdx.x; i < nqv * NQ * D; i += blockDim.x) req[16 + i] = q_rot[i];
     __shared__ int cnt[NKV];
     if (threadIdx.x < NKV) cnt[threadIdx.x] = 0;
     __syncthreads();
@@ -377,22 +413,25 @@ tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const in
     for (int g = 0; g < NKV; ++g) {
         for (int base = 0; base < K; base += blockDim.x) {
             const int i = base + threadIdx.x;
-            int s = -1;
+            int s = -1, b = 0;
             if (i < K) {
-                const int b = sel[g * kmax + i];
-                reqi[16 + NQ * D + g * kmax + i] = b;
+                b = sel[g * kmax + i];
+                reqi[16 + nqv * NQ * D + g * kmax + i] = b;
                 s = blk2slot[(size_t)g * nbmax + b];
             }
             const unsigned bal = __ballot_sync(0xffffffffu, s >= 0);
             int o = 0;
             if (lane == 0 && bal) o = atomicAdd(&cnt[g], __popc(bal));
             o = __shfl_sync(0xffffffffu, o, 0);
-            if (s >= 0) hlist[g * kmax + o + __popc(bal & lt)] = s;
+            if (s >= 0) {
+                hlist[g * kmax + o + __popc(bal & lt)] = s;
+                hblk[g * kmax + o + __popc(bal & lt)] = b;
+            }
         }
     }
     __syncthreads();
     if (threadIdx.x < NKV) nh[threadIdx.x] = cnt[threadIdx.x];
-    if (threadIdx.x == 0) reqi[0] = K;
+    if (threadIdx.x == 0) { reqi[0] = K; reqi[1] = dyn->pos; reqi[2] = nqv; }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *req_flag = dyn->seq;
@@ -458,12 +497,13 @@ tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, i
     for (int i = threadIdx.x; i < TILE_BYTES / 16; i += blockDim.x) st[i] = tile[i];
     __syncthreads();
     const int8_t* q = reinterpret_cast<const int8_t*>(st);
-    const float* sc = reinterpret_cast<const float*>(q + TILE_SC);
+    const uint8_t* qu = reinterpret_cast<const uint8_t*>(st);
+    const __half* sc = reinterpret_cast<const __half*>(qu + TILE_SC);
     for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
         const int tt = i / D, c = i % D;
         const size_t row = ((size_t)g * ld + hot0 + s * 16 + tt) * D + c;
-        tk[row] = __float2bfloat16((float)q[c * 16 + tt] * sc[tt]);
-        tv[row] = __float2bfloat16((float)q[TILE_V + i] * sc[16 + tt]);
+        tk[row] = __float2bfloat16((float)q[c * 16 + tt] * __half2float(sc[tt]));
+        tv[row] = __float2bfloat16((float)s4(qu[TILE_V + tt * (D / 2) + (c >> 1)], c & 1) * __half2float(sc[16 + tt]));
     }
     if (threadIdx.x == 0) {
         if (old >= 0) blk2slot[(size_t)g * nbmax + old] = -1;
@@ -501,13 +541,20 @@ __device__ __forceinline__ unsigned pack_bf16(float lo, float hi) {
 
 // Atención causal de un trozo de prefill [start, start+C) sobre una lista virtual de bloques de 16 tokens:
 //   sumidero [0, sink) · lejanos [sink, F) (todos, o los `kt` elegidos por tesela en `sel`) · locales [max(F,sink), fila].
+// Por segmentos: cada llamada recorre los bloques virtuales [vb_lo, vb_hi) (vb_hi < 0: hasta el final) cuyas
+// posiciones caen en [kp_lo, kp_hi), y acumula el estado online (o, m, l) en `st` [C][NQ][D+2] entre llamadas
+// (ini: empieza de cero; fin: normaliza y escribe `out`). Así la VRAM del lejano no depende del contexto y las
+// tres regiones de Dual Chunk Attention se atienden con su variante de q (el puntero q_rot de cada llamada).
+// Copia del lejano: stg_mode 0 = [fb − stg_base][NKV][TILE] (segmento contiguo); 1 = compacta
+// [g][tesela][kt][TILE] (solo los bloques elegidos, reunidos con gather_tiles).
 // Los bloques del sumidero y locales se leen de la caché bf16 (anillo si ring > 0, por posición si ring = 0).
 // Los lejanos, de las teselas int8 de `stg` ([b][NKV][TILE_BYTES], copia del arena) o, si stg es nulo, de la caché
 // por posición. q_rot f32 [NQ][C][D]; out bf16 [C][NQ·D]. grid (ceil(C/64), NQ), block 128.
 extern "C" __global__ void __launch_bounds__(128)
 attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int ld,
                 int ring, int sink, const uint8_t* __restrict__ stg, int F, const int* __restrict__ sel, int kt, int ntiles,
-                bf16* __restrict__ out) {
+                bf16* __restrict__ out, int stg_mode, int stg_base, int vb_lo, int vb_hi, int kp_lo, int kp_hi,
+                float* __restrict__ st, int ini, int fin) {
     const int tile = blockIdx.x, h = blockIdx.y, g = h / G;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
     const int r0 = tile * PF_ROWS;
@@ -544,6 +591,21 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
 #pragma unroll
     for (int n = 0; n < D / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
+    if (!ini && st) {  // continúa el estado de la llamada anterior (l completo solo en el lane tig == 0)
+        if (rA < C) {
+            const float* sa = st + ((size_t)rA * NQ + h) * (D + 2);
+#pragma unroll
+            for (int n = 0; n < D / 8; ++n) { o[n][0] = sa[8 * n + tig * 2]; o[n][1] = sa[8 * n + tig * 2 + 1]; }
+            mA = sa[D]; lA = tig == 0 ? sa[D + 1] : 0.f;
+        }
+        if (rB < C) {
+            const float* sb = st + ((size_t)rB * NQ + h) * (D + 2);
+#pragma unroll
+            for (int n = 0; n < D / 8; ++n) { o[n][2] = sb[8 * n + tig * 2]; o[n][3] = sb[8 * n + tig * 2 + 1]; }
+            mB = sb[D]; lB = tig == 0 ? sb[D + 1] : 0.f;
+        }
+    }
+    const int vb_end = vb_hi < 0 ? nblk : min(vb_hi, nblk);
 
     __shared__ __align__(16) bf16 sK[64][PF_STR];
     __shared__ __align__(16) bf16 sV[D][PF_VSTR];  // traspuesta: [dim][token]
@@ -551,13 +613,14 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
     
 
     const int ltok = threadIdx.x >> 1, half = threadIdx.x & 1;  // carga: un token, D/2 dims por hilo
-    for (int ib = 0; ib < nblk; ib += 4) {
+    for (int ib = max(vb_lo, 0); ib < vb_end; ib += 4) {
+        int any_in = 0;
         {
             const int vbk = ib + (ltok >> 4), ti = ltok & 15;
             int pos = 0x7fffffff;
-            int kind = 0;  // 0 nada, 1 caché bf16, 2 tesela int8
+            int kind = 0;  // 0 nada, 1 caché bf16, 2 tesela del arena
             int slot = 0, fb = 0;
-            if (vbk < nblk) {
+            if (vbk < vb_end) {
                 int pb;
                 if (vbk < nsink) { pb = vbk; kind = 1; }
                 else if (vbk < nsink + nfar) {
@@ -566,7 +629,7 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
                     kind = stg ? 2 : 1;
                 } else { pb = ring0 + (vbk - nsink - nfar); kind = 1; }
                 pos = pb * 16 + ti;
-                if (pos > last) { kind = 0; pos = 0x7fffffff; }
+                if (pos > last || pos < kp_lo || pos >= kp_hi) { kind = 0; pos = 0x7fffffff; }
                 slot = ring ? ring_slot(pos, sink, ring) : pos;
             }
             const int d0 = half * (D / 2);
@@ -579,23 +642,29 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
 #pragma unroll
                 for (int j = 0; j < D / 2; ++j) sV[d0 + j][ltok] = vs[j];
             } else if (kind == 2) {
-                const uint8_t* tl = stg + ((size_t)fb * NKV + g) * TILE_BYTES;
-                const float* tsc = reinterpret_cast<const float*>(tl + TILE_SC);
-                const float kscale = tsc[ti], vscale = tsc[16 + ti];
+                const uint8_t* tl = stg_mode ? stg + (((size_t)g * ntiles + tile) * kt + (vbk - nsink)) * TILE_BYTES
+                                             : stg + ((size_t)(fb - stg_base) * NKV + g) * TILE_BYTES;
+                const __half* tsc = reinterpret_cast<const __half*>(tl + TILE_SC);
+                const float kscale = __half2float(tsc[ti]), vscale = __half2float(tsc[16 + ti]);
                 const int8_t* kt8 = reinterpret_cast<const int8_t*>(tl);
-                const int8_t* vt8 = kt8 + TILE_V + ti * D + d0;
+                const uint8_t* vt4 = tl + TILE_V + ti * (D / 2) + d0 / 2;
 #pragma unroll
-                for (int j = 0; j < D / 2; ++j) {
-                    sK[ltok][d0 + j] = __float2bfloat16((float)kt8[(d0 + j) * 16 + ti] * kscale);
-                    sV[d0 + j][ltok] = __float2bfloat16((float)vt8[j] * vscale);
+                for (int j = 0; j < D / 2; ++j) sK[ltok][d0 + j] = __float2bfloat16((float)kt8[(d0 + j) * 16 + ti] * kscale);
+#pragma unroll
+                for (int j = 0; j < D / 4; ++j) {
+                    const unsigned b = vt4[j];
+                    sV[d0 + 2 * j][ltok] = __float2bfloat16((float)s4(b, 0) * vscale);
+                    sV[d0 + 2 * j + 1][ltok] = __float2bfloat16((float)s4(b, 1) * vscale);
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < D / 2; ++j) { sK[ltok][d0 + j] = __float2bfloat16(0.f); sV[d0 + j][ltok] = __float2bfloat16(0.f); }
             }
             if (half == 0) spos[ltok] = pos;
+            any_in = pos != 0x7fffffff;
         }
-        __syncthreads();
+        // grupo vacío (fuera del rango de esta llamada): sin cálculo
+        if (!__syncthreads_or(any_in)) continue;
         // S = Q·Kᵀ (16 filas × 64 tokens por warp)
         float s[8][4];
 #pragma unroll
@@ -661,6 +730,21 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
     lA += __shfl_xor_sync(0xffffffffu, lA, 2);
     lB += __shfl_xor_sync(0xffffffffu, lB, 1);
     lB += __shfl_xor_sync(0xffffffffu, lB, 2);
+    if (!fin) {  // guarda el estado para la llamada siguiente
+        if (rA < C) {
+            float* sa = st + ((size_t)rA * NQ + h) * (D + 2);
+#pragma unroll
+            for (int n = 0; n < D / 8; ++n) { sa[8 * n + tig * 2] = o[n][0]; sa[8 * n + tig * 2 + 1] = o[n][1]; }
+            if (tig == 0) { sa[D] = mA; sa[D + 1] = lA; }
+        }
+        if (rB < C) {
+            float* sb = st + ((size_t)rB * NQ + h) * (D + 2);
+#pragma unroll
+            for (int n = 0; n < D / 8; ++n) { sb[8 * n + tig * 2] = o[n][2]; sb[8 * n + tig * 2 + 1] = o[n][3]; }
+            if (tig == 0) { sb[D] = mB; sb[D + 1] = lB; }
+        }
+        return;
+    }
     const float iA = lA > 0.f ? 1.f / lA : 0.f, iB = lB > 0.f ? 1.f / lB : 0.f;
 #pragma unroll
     for (int n = 0; n < D / 8; ++n) {
@@ -723,4 +807,18 @@ extern "C" __global__ void dequant_q4(const unsigned* __restrict__ q, const __ha
             o[j] = __floats2bfloat162_rn((float)((word >> (8 * j)) & 15u) * sc + mn, (float)((word >> (8 * j + 4)) & 15u) * sc + mn);
         *reinterpret_cast<uint4*>(out + i * 8) = *reinterpret_cast<const uint4*>(o);
     }
+}
+
+// Reúne las teselas de los bloques elegidos por tesela de consultas (prefill disperso): stg [g][tesela][kt][TILE]
+// ← arena (RAM mapeada) del bloque lejano sel[g][tesela][j]. grid (kt, teselas, NKV), block 128. La VRAM que
+// ocupa solo depende de kt y del trozo, no del contexto.
+extern "C" __global__ void __launch_bounds__(128)
+gather_tiles(const int* __restrict__ sel, int kt, int ntiles, const uint8_t* __restrict__ arena, int nu, int u0, int sinkb,
+             uint8_t* __restrict__ stg) {
+    const int j = blockIdx.x, tile = blockIdx.y, g = blockIdx.z;
+    const size_t li = ((size_t)g * ntiles + tile) * kt + j;
+    const int b = sel[li];
+    const uint4* src = reinterpret_cast<const uint4*>(arena + ((size_t)(sinkb + b) * nu + u0 + g) * TILE_BYTES);
+    uint4* dst = reinterpret_cast<uint4*>(stg + li * TILE_BYTES);
+    for (int i = threadIdx.x; i < TILE_BYTES / 16; i += blockDim.x) dst[i] = src[i];
 }

@@ -15,8 +15,8 @@ Cada decisión remite a una medición de las fases anteriores (`results/`).
 - int4 (`py/quantize_q4.py`): asimétrico por grupos de 128, RTN. GEMV propio en el decode y descuantización a
   bf16 + cuBLAS en el prefill. Coste medido: +0,061 nats/token (perplejidad ×1,063).
 - El 7B con KV entero en VRAM solo cabe hasta ~40K tokens. Más allá, los dos niveles son obligatorios.
-- A 1M el arena int8 del 7B ocupa ~30 GB de RAM (Llama-3.1-8B necesitaría ~66 GB). Más allá de 256K,
-  Qwen2.5-7B-1M usa Dual Chunk Attention, que el motor aún no implementa.
+- A 1M el arena del 7B ocupa 21,4 GiB de RAM con la tesela v2 (K int8, V int4). El driver solo deja fijar ~30 GB;
+  Llama-3.1-8B (8 cabezas KV) no cabría. Más allá de 253 952 tokens se aplica Dual Chunk Attention (`--dca`).
 
 ## 1. Política de atención por capa
 
@@ -108,6 +108,10 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
   Pendiente: modo híbrido (GPU por zero-copy + CPU) y probar 1M.
 - **P (hecho, `results/engine_prefill.md`):** prefill con tensor cores, 6,2× más rápido que el fp32 a 20K.
   Ingesta en dos niveles con VRAM acotada (2,3 GiB de pico a 256K). Aguja recuperada a 256K con texto real.
+- **7B a 1M (hecho, `results/engine_1m.md`):** tesela v2 del arena (V int4) para caber en los ~30 GB de memoria
+  bloqueada, presupuesto fijo de bloques en decode y prefill, prefill con VRAM constante (gather de los bloques
+  elegidos / segmentos con estado LSE) y Dual Chunk Attention validada frente a PyTorch. La aguja se recupera a
+  256K, 512K y 1M de texto real con ≤ 6,95 GiB de VRAM y ~43 tok/s de decode a 1M.
 - **E6:** varios flujos (micro-lotes), amortizando la lectura de pesos.
 - **Q (paralelo, Python):** índice por token para las 24 capas y validación de calidad de `sparse-all`.
   Decide el preset por defecto.

@@ -21,6 +21,22 @@ pub use prefill::{PrefillMode, PrefillStats};
 /// Fichero de pesos int4 de `py/quantize_q4.py`.
 pub const Q4_FILE: &str = "raycull_q4g128.safetensors";
 
+/// Dual Chunk Attention activa: trozos de `l` = chunk_size − local_size posiciones; la consulta se rota con
+/// pos mod l (intra), min(pos mod l + l, cs) (trozo anterior) o cs (anteriores); temperatura desde `orig`.
+#[derive(Clone, Copy, Debug)]
+pub struct Dca {
+    pub l: usize,
+    pub cs: usize,
+    pub orig: usize,
+}
+
+impl Dca {
+    /// Temperatura de la consulta para una secuencia de n tokens (vLLM: max(1, 0,1·ln(n/orig) + 1)).
+    pub fn temp(&self, n: usize) -> f32 {
+        if self.orig == 0 { 1.0 } else { (0.1 * (n as f64 / self.orig as f64).ln() + 1.0).max(1.0) as f32 }
+    }
+}
+
 /// Dimensiones del modelo que usan los kernels.
 #[derive(Clone, Copy, Debug)]
 pub struct Dims {
@@ -92,17 +108,32 @@ pub struct LayerW {
     pub ln2: DevBuf,
 }
 
-/// Tabla de embeddings: en VRAM, o en RAM mapeada (zero-copy).
+/// Tabla de embeddings: en VRAM, o en RAM normal (no bloqueada: la memoria bloqueada se reserva para el arena);
+/// en ese caso el host copia las filas del trozo a un búfer mapeado pequeño antes de cada lanzamiento.
 enum Embed {
     Dev(DevBuf),
-    Host(HostBuf),
+    Host { data: Vec<u8>, stage: HostBuf, row: usize },
 }
 
 impl Embed {
     fn ptr(&self) -> u64 {
         match self {
             Embed::Dev(b) => b.ptr,
-            Embed::Host(b) => b.dptr,
+            Embed::Host { stage, .. } => stage.dptr,
+        }
+    }
+    /// Deja listas las filas de `ids` y devuelve (puntero de índices, tabla) para `embed_gather`.
+    fn prepare(&mut self, ids: &[u32], ids_dev: u64, iota: u64) -> (u64, u64) {
+        match self {
+            Embed::Dev(b) => (ids_dev, b.ptr),
+            Embed::Host { data, stage, row } => {
+                let dst = stage.as_mut_slice::<u8>();
+                for (r, &t) in ids.iter().enumerate() {
+                    let t = t as usize;
+                    dst[r * *row..(r + 1) * *row].copy_from_slice(&data[t * *row..(t + 1) * *row]);
+                }
+                (iota, stage.dptr)
+            }
         }
     }
 }
@@ -164,6 +195,11 @@ pub struct TokIndexGpu {
 
 impl TokIndexGpu {
     pub fn load(gpu: &Gpu, file: &Path, nmax: usize, cmax: usize, keep: f64) -> Result<Self> {
+        Self::load_kmax(gpu, file, nmax, cmax, ((nmax / 16) as f64 * keep).ceil() as usize + 2)
+    }
+
+    /// Como `load`, con el máximo de bloques elegidos por cabeza dado (para un presupuesto fijo de bloques).
+    pub fn load_kmax(gpu: &Gpu, file: &Path, nmax: usize, cmax: usize, kmax: usize) -> Result<Self> {
         let f = std::fs::File::open(file)?;
         let mmap = unsafe { memmap2::Mmap::map(&f)? };
         let (_, meta) = SafeTensors::read_metadata(&mmap)?;
@@ -184,7 +220,6 @@ impl TokIndexGpu {
             w.insert(n.to_string(), upload(gpu, bytes(&st, n)?)?);
         }
         let li = layers.len();
-        let kmax = ((nmax / 16) as f64 * keep).ceil() as usize + 2;
         let (_, tok_cubin) = engine_cubins(d, g * nkv, nkv)?;
         let m = gpu.module(tok_cubin)?;
         Ok(Self {
@@ -229,11 +264,14 @@ pub struct Qwen2 {
     blas: Blas,
     k: Kern,
     embed: Embed,
+    iota: DevBuf, // 0..cmax (índices de las filas del búfer de embeddings en RAM)
     lm_head: Option<LinW>,
     norm: DevBuf,
     pub layers: Vec<LayerW>,
     /// Bytes de pesos en VRAM (capas + lm_head + normas).
     pub weight_bytes: usize,
+    /// Dual Chunk Attention (None: RoPE normal en todas las posiciones).
+    pub dca: Option<Dca>,
     deq: Option<DevBuf>, // bf16 [n·k] máx., para las GEMM int4 con varias filas
     /// Caché KV completa [capa][NKV][Nmax][D] (None si todas las capas usan los dos niveles).
     pub cache_k: Option<DevBuf>,
@@ -363,12 +401,12 @@ impl Qwen2 {
             }
         }
         let (embed, norm, lm_head) = if q4 {
-            // embedding en RAM mapeada: el decode solo lee una fila por token
+            // embedding en RAM normal: solo se copian las filas de cada trozo a un búfer mapeado
             let e = bytes(&st, "embed")?;
-            let mut hb = gpu.alloc_host(e.len(), HOST_PORTABLE | HOST_MAPPED)?;
-            hb.as_mut_slice::<u8>().copy_from_slice(e);
+            let row = dm.h * 2;
+            let stage = gpu.alloc_host(cmax.max(1) * row, HOST_PORTABLE | HOST_MAPPED)?;
             let lm = if cfg.tie_word_embeddings { None } else { Some(load_q4(gpu, &st, "lm_head")?) };
-            (Embed::Host(hb), upload(gpu, bytes(&st, "norm")?)?, lm)
+            (Embed::Host { data: e.to_vec(), stage, row }, upload(gpu, bytes(&st, "norm")?)?, lm)
         } else {
             let lm = if cfg.tie_word_embeddings {
                 None
@@ -377,7 +415,7 @@ impl Qwen2 {
             };
             (Embed::Dev(upload(gpu, bytes(&st, "model.embed_tokens.weight")?)?), upload(gpu, bytes(&st, "model.norm.weight")?)?, lm)
         };
-        if lm_head.is_none() && matches!(embed, Embed::Host(_)) {
+        if lm_head.is_none() && matches!(embed, Embed::Host { .. }) {
             return Err("embedding atado en RAM: no soportado (el lm_head necesita los pesos en VRAM)".into());
         }
         let mut weight_bytes = layers.iter().map(|l| l.wqkv.bytes() + l.wo.bytes() + l.wgu.bytes() + l.wd.bytes() + l.ln1.bytes * 2).sum::<usize>()
@@ -445,10 +483,16 @@ impl Qwen2 {
             pf: None,
             inv_freq: gpu.alloc(d / 2 * 4)?,
             ids: gpu.alloc(cmax * 4)?,
+            iota: {
+                let v: Vec<i32> = (0..cmax.max(1) as i32).collect();
+                let b = gpu.alloc(v.len() * 4)?;
+                htod(b.ptr, &v)?;
+                b
+            },
             x: gpu.alloc(cmax * h * 4)?,
             xn: gpu.alloc(cmax * i_sz.max(h) * 2)?,
             qkv: gpu.alloc(cmax * dm.qkv() * 4)?,
-            qrot: gpu.alloc(cmax * nq * d * 4)?,
+            qrot: gpu.alloc(3 * cmax * nq * d * 4)?, // 3 variantes de q con Dual Chunk Attention
             attn_o: gpu.alloc(cmax * nq * d * 2)?,
             gu: gpu.alloc(cmax * 2 * i_sz * 4)?,
             act: gpu.alloc(cmax * i_sz * 2)?,
@@ -472,6 +516,7 @@ impl Qwen2 {
             norm,
             layers,
             weight_bytes,
+            dca: None,
             deq,
             nmax,
             att: 1.0,
@@ -482,6 +527,26 @@ impl Qwen2 {
         let mut me = s;
         me.set_yarn(1.0)?;
         Ok(me)
+    }
+
+    /// Activa Dual Chunk Attention con la configuración del modelo (o con trozos de `chunk`/`local` para pruebas).
+    pub fn enable_dca(&mut self, chunk_local: Option<(usize, usize)>) -> Result<()> {
+        let (cs, ls, orig) = match (chunk_local, self.cfg.dca()) {
+            (Some((c, l)), Some((_, _, o))) => (c, l, o),
+            (Some((c, l)), None) => (c, l, 0),
+            (None, Some(x)) => x,
+            (None, None) => return Err("el modelo no declara dual_chunk_attention_config".into()),
+        };
+        if self.tier.is_some() {
+            return Err("activa Dual Chunk Attention antes del nivel en RAM (el pedido de la CPU depende de ello)".into());
+        }
+        let l = cs - ls;
+        if l % self.cmax != 0 || l % 64 != 0 {
+            return Err(format!("chunk_size − local_size = {l} debe ser múltiplo del trozo de prefill ({}) y de 64", self.cmax).into());
+        }
+        self.dca = Some(Dca { l, cs, orig });
+        self.graph = None;
+        Ok(())
     }
 
     /// Comprueba que el índice se entrenó para esta geometría.
@@ -569,16 +634,20 @@ impl Qwen2 {
             return Err("forward necesita la caché completa (haz el prefill antes de activar los dos niveles)".into());
         }
         self.check_index()?;
+        if self.dca.is_some() {
+            return Err("forward (kernels originales) no implementa Dual Chunk Attention: usa prefill_with + step".into());
+        }
         let dm = self.dims;
         let (h, nq, nkv, d, i_sz, v) = (dm.h, dm.nq, dm.nkv, dm.d, dm.i, dm.v);
         let (h_i, i_i, nmax_i, c_i, start_i) = (h as i32, i_sz as i32, self.nmax as i32, c as i32, start as i32);
         let eps = self.cfg.rms_norm_eps as f32;
         let ids_i: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
         htod(self.ids.ptr, &ids_i)?;
+        let (idp, embp) = self.embed.prepare(ids, self.ids.ptr, self.iota.ptr);
         let s = &self.stream;
         let mut att_sum = (0f64, 0usize);
         unsafe {
-            launch(&self.k.embed, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr(), self.x.ptr, h_i])?;
+            launch(&self.k.embed, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![idp, embp, self.x.ptr, h_i])?;
         }
         for l in 0..dm.nl {
             let lw = &self.layers[l];
@@ -596,7 +665,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (c as u32, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, nmax_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           null, 0i32, 0i32, null, 0i32, 0i32, 0i32])?;
+                           null, 0i32, 0i32, null, 0i32, 0i32, 0i32, 0i32, 0i32, 1.0f32])?;
             }
             if let (Some(ix), Some(li)) = (&self.index, li) {
                 // códigos int4 de los tokens nuevos (todas las cabezas KV) y arrastre de k_{t-1}
@@ -637,7 +706,7 @@ impl Qwen2 {
                         let u0 = li * nkv;
                         let n_far = local0 - e.sink;
                         let nb = n_far / e.block;
-                        k = ((nb as f64 * e.keep).round() as usize).clamp(1, nb.min(ix.kmax));
+                        k = e.k_for(nb).min(ix.kmax);
                         let (st_w1, st_mu) = ((dm.dpsi() * 256) as i64, dm.dpsi() as i64);
                         let (nf_i, ld, nb_i, k_i) = (n_far as i32, self.nmax as i64, nb as i32, k as i32);
                         unsafe {

@@ -19,10 +19,10 @@ use std::time::Instant;
 
 /// Posiciones del anillo además del sumidero: ≥ trozo de prefill + ventana + S − 1 (potencia de 2).
 pub const RING: usize = 4096;
-/// Bytes por tesela (bloque de 16 tokens, una unidad): Kᵀ[64][16] i8 | V[16][64] i8 | escK[16] f32 | escV[16] f32.
+/// Tesela (bloque de 16 tokens, una unidad): Kᵀ[D][16] int8 | V[16][D/2] int4 con signo | escK[16] f16 | escV[16] f16.
 /// Bytes de una tesela para head_dim `d`.
 pub const fn tile_bytes(d: usize) -> usize {
-    2 * 16 * d + 8 * 16
+    24 * d + 64
 }
 /// Cabecera del pedido (floats) antes de q.
 pub const REQ_HDR: usize = 16;
@@ -81,6 +81,9 @@ pub struct Tier {
     pub tile: usize,
     /// Floats del parcial al principio de la respuesta (NQ·(2+D), alineado); la lista de promociones va detrás.
     pub resp_part: usize,
+    /// Variantes de q en el pedido (3 con Dual Chunk Attention) y longitud de trozo de DCA (0 = sin DCA).
+    pub nqv: usize,
+    pub dca_l: usize,
     pub sink: usize,
     /// Inicio de las ranuras calientes (= sumidero + anillo), en tokens.
     pub near: usize,
@@ -109,7 +112,8 @@ fn mapped(gpu: &Gpu, bytes: usize) -> Result<HostBuf> {
 }
 
 impl Tier {
-    pub fn new(gpu: &Gpu, nt: usize, dm: Dims, sink: usize, nmax: usize, kmax: usize, cfg: TierCfg) -> Result<Self> {
+    pub fn new(gpu: &Gpu, nt: usize, dm: Dims, sink: usize, nmax: usize, kmax: usize, cfg: TierCfg, dca_l: usize) -> Result<Self> {
+        let nqv = if dca_l > 0 { 3 } else { 1 };
         let (d, nq, nkv) = (dm.d, dm.nq, dm.nkv);
         assert_eq!(dm.g, G);
         let tile = tile_bytes(d);
@@ -120,7 +124,7 @@ impl Tier {
         let nblk_abs = nmax.div_ceil(16);
         let nu = nkv * nt;
         let resp_part = (nq * (2 + d)).next_multiple_of(64);
-        let req_stride = ((REQ_HDR + nq * d + nkv * kmax) * 4).next_multiple_of(256);
+        let req_stride = ((REQ_HDR + nqv * nq * d + nkv * kmax) * 4).next_multiple_of(256);
         let resp_stride = ((resp_part + 4 + 4 * nkv * cfg.promote_max) * 4).next_multiple_of(256);
         let arena_bytes = nblk_abs * nu * tile;
         let arena = gpu
@@ -141,6 +145,8 @@ impl Tier {
             nkv,
             tile,
             resp_part,
+            nqv,
+            dca_l,
             sink,
             near,
             ld,
@@ -199,15 +205,15 @@ impl Tier {
                         let p = (base + t * tile) as *mut u8;
                         unsafe {
                             let words = p as *mut u32;
-                            for i in 0..(tile - 128) / 4 {
+                            for i in 0..(tile - 64) / 4 {
                                 x ^= x << 13;
                                 x ^= x >> 17;
                                 x ^= x << 5;
                                 *words.add(i) = x;
                             }
-                            let sc = p.add(tile - 128) as *mut f32;
+                            let sc = p.add(tile - 64) as *mut u16;
                             for i in 0..32 {
-                                *sc.add(i) = 0.004 + (i as f32) * 1e-4;
+                                *sc.add(i) = half::f16::from_f32(if i < 16 { 0.004 } else { 0.06 } + (i as f32) * 1e-4).to_bits();
                             }
                         }
                     }
@@ -228,6 +234,9 @@ impl Tier {
             nkv: self.nkv,
             tile: self.tile,
             resp_part: self.resp_part,
+            nqv: self.nqv,
+            dca_l: self.dca_l,
+            sink: self.sink,
             sinkb: self.sink / 16,
             slots: self.slots,
             nbmax: self.nbmax,
@@ -288,6 +297,9 @@ struct WorkerCtx {
     nkv: usize,
     tile: usize,
     resp_part: usize,
+    nqv: usize,
+    dca_l: usize,
+    sink: usize,
     sinkb: usize,
     slots: usize,
     nbmax: usize,
@@ -392,11 +404,16 @@ impl WorkerCtx {
         let reqf = (self.req + ti * self.req_stride) as *const f32;
         let reqi = reqf as *const i32;
         let k = unsafe { std::ptr::read_volatile(reqi) } as usize;
-        let mut q = vec![[[0f32; D]; G]; nkv];
+        let tq = unsafe { std::ptr::read_volatile(reqi.add(1)) } as usize;
+        let nqv = self.nqv;
+        // q[variante][cabeza KV]: con Dual Chunk Attention la variante depende de la región del bloque
+        let mut q = vec![vec![[[0f32; D]; G]; nkv]; nqv];
         let sc = 1.0 / (D as f32).sqrt();
-        for h in 0..nq {
-            for d in 0..D {
-                q[h / G][h % G][d] = unsafe { std::ptr::read_volatile(reqf.add(REQ_HDR + h * D + d)) } * sc;
+        for (v, qv) in q.iter_mut().enumerate() {
+            for h in 0..nq {
+                for d in 0..D {
+                    qv[h / G][h % G][d] = unsafe { std::ptr::read_volatile(reqf.add(REQ_HDR + (v * nq + h) * D + d)) } * sc;
+                }
             }
         }
         let respf = (self.resp + ti * self.resp_stride) as *mut f32;
@@ -410,7 +427,7 @@ impl WorkerCtx {
             let rq = reqi as usize;
             pool.run(&|w| {
                 if w < nkv {
-                    let sel = unsafe { std::slice::from_raw_parts((rq as *const i32).add(REQ_HDR + nq * D + w * kmax) as *const u32, k) };
+                    let sel = unsafe { std::slice::from_raw_parts((rq as *const i32).add(REQ_HDR + nqv * nq * D + w * kmax) as *const u32, k) };
                     unsafe { (*hp.get().add(ti * nkv + w)).plan_into(sel, pmax, &mut *pp.get().add(w)) };
                 }
             });
@@ -448,6 +465,15 @@ impl WorkerCtx {
             let st = SyncPtr(states.as_mut_ptr());
             let it = &items[..];
             let (arena, nu, sinkb, nth) = (self.arena, self.nu, self.sinkb, pool.n);
+            let (dca_l, sink) = (self.dca_l, self.sink);
+            // variante de q del bloque: 0 mismo trozo, 1 trozo anterior, 2 anteriores
+            let var = move |blk: u32| -> usize {
+                if dca_l == 0 {
+                    return 0;
+                }
+                let d = tq / dca_l - (sink + 16 * blk as usize) / dca_l;
+                d.min(2)
+            };
             let qr = &q;
             pool.run(&|w| {
                 let s = unsafe { &mut *st.get().add(w) };
@@ -463,7 +489,8 @@ impl WorkerCtx {
                     if i + 2 < b {
                         unsafe { prefetch_tile(tile_of(i + 2), tile) };
                     }
-                    unsafe { attend_block(&qr[it[i].0 as usize], tile_of(i), &mut s[it[i].0 as usize]) };
+                    let (g, blk) = (it[i].0 as usize, it[i].1);
+                    unsafe { attend_block(&qr[var(blk)][g], tile_of(i), &mut s[g]) };
                 }
             });
         }
@@ -553,6 +580,19 @@ unsafe fn ld_i8(p: *const i8) -> __m256 {
 #[repr(C, align(32))]
 struct Rows<const D: usize>([[f32; D]; 16]);
 
+/// Byte de V int4 → (dimensión par, impar) como f32 con signo.
+static NIB: [[f32; 2]; 256] = {
+    let mut t = [[0f32; 2]; 256];
+    let mut b = 0;
+    while b < 256 {
+        let lo = (b & 15) as i32;
+        let hi = (b >> 4) as i32;
+        t[b] = [(if lo >= 8 { lo - 16 } else { lo }) as f32, (if hi >= 8 { hi - 16 } else { hi }) as f32];
+        b += 1;
+    }
+    t
+};
+
 /// Pide a la caché las 34 líneas de una tesela (el acceso a teselas es aleatorio: sin esto cada una
 /// paga la latencia de DRAM).
 #[inline]
@@ -567,12 +607,18 @@ unsafe fn prefetch_tile(p: *const u8, tile: usize) {
 /// Actualiza el estado de las 7 consultas `q` (ya escaladas por 1/√D) con un bloque de 16 tokens del arena.
 ///
 /// # Safety
-/// `tile` debe apuntar a una tesela válida de `tile_bytes(D)` bytes; requiere AVX2 + FMA. D múltiplo de 8, ≤ 128.
-#[target_feature(enable = "avx2,fma")]
+/// `tile` debe apuntar a una tesela válida de `tile_bytes(D)` bytes; requiere AVX2 + FMA + F16C. D múltiplo de 8, ≤ 128.
+#[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, st: &mut PState<D>) {
     let k = tile as *const i8; // Kᵀ [D][16]
-    let v = k.add(16 * D);
-    let sc = tile.add(32 * D) as *const f32;
+    let v = tile.add(16 * D); // V int4 [16][D/2]
+    // escalas f16 → f32
+    let sch = tile.add(24 * D) as *const __m128i;
+    let mut scf = [0f32; 32];
+    for i in 0..4 {
+        _mm256_storeu_ps(scf.as_mut_ptr().add(8 * i), _mm256_cvtph_ps(_mm_loadu_si128(sch.add(i))));
+    }
+    let sc = scf.as_ptr();
     // puntuaciones de 16 tokens por cabeza: dos vectores de 8 tokens, sin sumas horizontales
     let mut slo = [_mm256_setzero_ps(); G];
     let mut shi = [_mm256_setzero_ps(); G];
@@ -590,9 +636,13 @@ pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, s
     let (kslo, kshi) = (_mm256_loadu_ps(sc), _mm256_loadu_ps(sc.add(8)));
     let mut vf = Rows([[0f32; D]; 16]);
     for t in 0..16 {
-        let vs = _mm256_set1_ps(*sc.add(16 + t));
-        for c in 0..D / 8 {
-            _mm256_store_ps(vf.0[t].as_mut_ptr().add(c * 8), _mm256_mul_ps(ld_i8(v.add(t * D + c * 8)), vs));
+        let vs = *sc.add(16 + t);
+        let row = vf.0[t].as_mut_ptr();
+        let vb = v.add(t * D / 2);
+        for c in 0..D / 2 {
+            let [lo, hi] = NIB[*vb.add(c) as usize];
+            *row.add(2 * c) = lo * vs;
+            *row.add(2 * c + 1) = hi * vs;
         }
     }
     for j in 0..G {
@@ -646,12 +696,12 @@ mod tests {
         let mut tiles = vec![0u8; nblk * tile];
         for t in 0..nblk {
             let p = &mut tiles[t * tile..(t + 1) * tile];
-            for b in p[..32 * D].iter_mut() {
+            for b in p[..24 * D].iter_mut() {
                 *b = (r() % 255) as u8;
             }
             for i in 0..32 {
-                let f = 0.003 + (r() % 100) as f32 * 1e-4;
-                p[32 * D + 4 * i..32 * D + 4 * i + 4].copy_from_slice(&f.to_le_bytes());
+                let f = half::f16::from_f32(0.003 + (r() % 100) as f32 * 1e-4 + if i >= 16 { 0.05 } else { 0.0 });
+                p[24 * D + 2 * i..24 * D + 2 * i + 2].copy_from_slice(&f.to_le_bytes());
             }
         }
         let mut q = [[0f32; D]; G];
@@ -670,11 +720,15 @@ mod tests {
             let mut vals = Vec::new();
             for t in 0..nblk {
                 let p = &tiles[t * tile..(t + 1) * tile];
-                let f = |i: usize| f32::from_le_bytes(p[32 * D + 4 * i..32 * D + 4 * i + 4].try_into().unwrap());
+                let f = |i: usize| half::f16::from_le_bytes(p[24 * D + 2 * i..24 * D + 2 * i + 2].try_into().unwrap()).to_f32();
+                let nib = |b: u8, hi: bool| -> f32 {
+                    let x = if hi { b >> 4 } else { b & 15 } as i32;
+                    (if x >= 8 { x - 16 } else { x }) as f32
+                };
                 for tt in 0..16 {
                     let k: f32 = (0..D).map(|d| q[j][d] * (p[d * 16 + tt] as i8) as f32).sum::<f32>() * f(tt);
                     sc.push(k);
-                    vals.push((0..D).map(|d| (p[16 * D + tt * D + d] as i8) as f32 * f(16 + tt)).collect::<Vec<f32>>());
+                    vals.push((0..D).map(|d| nib(p[16 * D + tt * D / 2 + d / 2], d % 2 == 1) * f(16 + tt)).collect::<Vec<f32>>());
                 }
             }
             let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);

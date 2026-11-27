@@ -25,6 +25,9 @@ pub struct ModelConfig {
     pub rope_scaling: Option<serde_json::Value>,
     #[serde(default)]
     pub model_type: String,
+    /// Dual Chunk Attention (Qwen2.5-1M): chunk_size, local_size, original_max_position_embeddings.
+    #[serde(default)]
+    pub dual_chunk_attention_config: Option<serde_json::Value>,
 }
 
 impl ModelConfig {
@@ -34,6 +37,12 @@ impl ModelConfig {
     }
     pub fn head_dim(&self) -> usize {
         self.head_dim_cfg.unwrap_or(self.hidden_size / self.num_attention_heads)
+    }
+    /// (chunk_size, local_size, original_max_position_embeddings) de Dual Chunk Attention, si el modelo lo usa.
+    pub fn dca(&self) -> Option<(usize, usize, usize)> {
+        let c = self.dual_chunk_attention_config.as_ref()?;
+        let g = |k: &str| c.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        Some((g("chunk_size")?, g("local_size")?, g("original_max_position_embeddings").unwrap_or(0)))
     }
     pub fn group(&self) -> usize {
         self.num_attention_heads / self.num_key_value_heads
@@ -58,6 +67,7 @@ impl ModelConfig {
             head_dim_cfg: None,
             rope_scaling: None,
             model_type: "qwen2".into(),
+            dual_chunk_attention_config: None,
         }
     }
 }
@@ -114,6 +124,10 @@ pub struct EngineConfig {
     pub block: usize,
     /// Fracción de bloques lejanos que se atienden.
     pub keep: f64,
+    /// Presupuesto fijo de bloques lejanos por cabeza KV y paso de decode (0 = usar `keep`).
+    pub top_blocks: usize,
+    /// Presupuesto fijo de bloques lejanos por tesela de 64 consultas en el prefill disperso (0 = fracción).
+    pub prefill_top_blocks: usize,
     /// Dimensión y bits del índice por token.
     pub index_dim: usize,
     pub index_bits: usize,
@@ -124,6 +138,17 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    /// Bloques lejanos elegidos por cabeza KV con `nb` candidatos (presupuesto fijo o fracción `keep`).
+    pub fn k_for(&self, nb: usize) -> usize {
+        let k = if self.top_blocks > 0 { self.top_blocks } else { ((nb as f64 * self.keep).round() as usize).max(1) };
+        k.min(nb)
+    }
+
+    /// Máximo de bloques elegidos por cabeza para una caché de `nmax` tokens (tamaño de los búferes de selección).
+    pub fn kmax_for(&self, nmax: usize) -> usize {
+        (if self.top_blocks > 0 { self.top_blocks } else { ((nmax / 16) as f64 * self.keep).ceil() as usize }) + 2
+    }
+
     pub fn preset(p: Preset, n_layers: usize, memory_layers: &[usize]) -> Self {
         let layers = (0..n_layers)
             .map(|l| match p {
@@ -139,6 +164,8 @@ impl EngineConfig {
             sink: 64,
             block: 16,
             keep: 0.05,
+            top_blocks: 0,
+            prefill_top_blocks: 0,
             index_dim: 16,
             index_bits: 4,
             hot_tokens: 32 * 1024,

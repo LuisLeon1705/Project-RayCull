@@ -28,11 +28,22 @@ impl Qwen2 {
         let kmax = self.index.as_ref().map(|ix| ix.kmax).unwrap_or(1);
         let (keep, kmax_i) = (e.keep, kmax as i32);
         let one = 1i32;
-        let splits = self.max_splits;
+        // con Dual Chunk Attention, un pase de atención por región, cada uno con su tercio de los trozos split-K
+        let (npass, dca_l, dca_cs, temp_orig) = match self.dca {
+            Some(c) => (3usize, c.l as i32, c.cs as i32, c.orig as i32),
+            None => (1, 0, 0, 0),
+        };
+        let spp = self.max_splits / npass;
+        let splits = spp * npass;
         let sp_i = splits as i32;
+        let nqv = npass as i32;
         unsafe {
-            launch(&self.k.setup, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.io_in.dptr, w_i, s_i, sink_i, keep, kmax_i, dynp, self.ids.ptr])?;
-            launch(&self.k.embed, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr(), self.x.ptr, h_i])?;
+            let kfix = e.top_blocks as i32;
+            launch(&self.k.setup, (1, 1, 1), (32, 1, 1), 0, s,
+                kargs![self.io_in.dptr, w_i, s_i, sink_i, keep, kmax_i, dynp, self.ids.ptr, kfix, temp_orig])?;
+            // tabla en VRAM: fila ids[0] (la escribe step_setup); en RAM: fila 0 del búfer mapeado (la copia `step`)
+            let idp = if matches!(self.embed, Embed::Host { .. }) { self.iota.ptr } else { self.ids.ptr };
+            launch(&self.k.embed, (1, 1, 1), (256, 1, 1), 0, s, kargs![idp, self.embed.ptr(), self.x.ptr, h_i])?;
         }
         for l in 0..dm.nl {
             let lw = &self.layers[l];
@@ -62,7 +73,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (1, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           dynp, ring, sink_i, arena, nu, u0, 0i32])?;
+                           dynp, ring, sink_i, arena, nu, u0, 0i32, dca_l, dca_cs, 1.0f32])?;
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
             if let (Some(ix), Some(li)) = (&self.index, li) {
@@ -103,23 +114,31 @@ impl Qwen2 {
                 }
             }
             // lista de bloques que atiende la GPU: selección completa (KV en VRAM) o solo aciertos calientes
-            let (blist, nblk, badd) = match (pruned, ti, &self.tier) {
+            let blist = match (pruned, ti, &self.tier) {
                 (true, Some(ti), Some(t)) => {
                     let ix = self.index.as_ref().unwrap();
                     let nbm = t.nbmax as i32;
                     unsafe {
                         launch(&self.k.tier_post, (1, 1, 1), (1024, 1, 1), 0, s,
                             kargs![ix.sel.ptr, dynp, t.blk2slot_ptr(ti), nbm, self.qrot.ptr, t.req_dptr(ti), kmax_i, t.req_flag_dptr(ti),
-                                   self.toks.ptr, self.ntok2.ptr])?;
+                                   self.toks.ptr, self.ntok2.ptr, nqv])?;
                     }
-                    (self.toks.ptr, self.ntok2.ptr, t.near as i32)
+                    // hblk (bloques de los aciertos) va detrás de hlist: posiciones para las regiones de DCA
+                    (self.toks.ptr, self.ntok2.ptr, t.near as i32, self.toks.at(nkv * kmax * 4))
                 }
-                (true, _, _) => (self.index.as_ref().unwrap().sel.ptr, null, sink_i),
-                _ => (null, null, 0i32),
+                (true, _, _) => (self.index.as_ref().unwrap().sel.ptr, null, sink_i, null),
+                _ => (null, null, 0i32, null),
             };
-            unsafe {
-                launch(&self.k.decode_blk, (splits as u32, nkv as u32, 1), (128, 1, 1), 0, s,
-                    kargs![self.qrot.ptr, ck, cv, ld_i, blist, kmax_i, nblk, badd, sink_i, ring, dynp, self.pm.ptr, self.pl.ptr, self.pacc.ptr])?;
+            let (blist, nblk, badd, bpos) = blist;
+            for pass in 0..npass {
+                let region = if npass == 1 { -1i32 } else { pass as i32 };
+                let qv = self.qrot.at(pass * nq * d * 4);
+                let (soff, sstr) = ((pass * spp) as i32, splits as i32);
+                unsafe {
+                    launch(&self.k.decode_blk, (spp as u32, nkv as u32, 1), (128, 1, 1), 0, s,
+                        kargs![qv, ck, cv, ld_i, blist, kmax_i, nblk, badd, sink_i, ring, dynp, self.pm.ptr, self.pl.ptr, self.pacc.ptr,
+                               region, dca_l, bpos, soff, sstr])?;
+                }
             }
             match (ti, &self.tier, pruned) {
                 (Some(ti), Some(t), true) => unsafe {
@@ -181,6 +200,10 @@ impl Qwen2 {
             write_volatile(p.add(1), pos as i32);
             write_volatile(p.add(2), seq);
         }
+        if let Embed::Host { .. } = self.embed {
+            let (ids_dev, iota) = (self.ids.ptr, self.iota.ptr);
+            self.embed.prepare(&[token], ids_dev, iota);
+        }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.use_graph {
             if self.graph.is_none() {
@@ -216,7 +239,7 @@ impl Qwen2 {
         let local0 = ((pos + 1).saturating_sub(e.window) / e.block) * e.block;
         if local0 > e.sink && self.index.is_some() {
             let nb = (local0 - e.sink) / e.block;
-            let k = ((nb as f64 * e.keep).round() as usize).clamp(1, nb.min(self.index.as_ref().unwrap().kmax));
+            let k = e.k_for(nb).min(self.index.as_ref().unwrap().kmax);
             self.last_attended = (e.sink + k * e.block + pos + 1 - local0) as f64 / (pos + 1) as f64;
         }
         Ok(unsafe { read_volatile(o) } as u32)
@@ -242,7 +265,7 @@ impl Qwen2 {
             return Err("sin caché completa todas las capas deben ser Memory con índice (preset sparse-all)".into());
         }
         let dm = self.dims;
-        let mut t = Tier::new(gpu, nt, dm, self.ecfg.sink, self.nmax, ix.kmax, cfg)?;
+        let mut t = Tier::new(gpu, nt, dm, self.ecfg.sink, self.nmax, ix.kmax, cfg, self.dca.map(|c| c.l).unwrap_or(0))?;
         memset_async(t.blk2slot.ptr, 0xff, t.blk2slot.bytes, &self.stream)?;
         if let Some(n) = migrate {
             let (n_i, nmax_i, ld_i, sink_i, ring_i, nu_i) = (n as i32, self.nmax as i32, t.ld as i32, self.ecfg.sink as i32, RING as i32, t.nu as i32);

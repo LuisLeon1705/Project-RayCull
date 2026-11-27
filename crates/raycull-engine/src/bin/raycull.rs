@@ -21,6 +21,35 @@ fn default_model() -> PathBuf {
     PathBuf::from(home).join(".cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B/snapshots/060db6499f32faf8b98477b0a26969ef7d8b9987")
 }
 
+/// Presupuestos fijos de bloques (--top-blocks en el decode, --ptop-blocks en el prefill disperso).
+fn apply_budget(args: &[String], e: &mut EngineConfig) {
+    if let Some(v) = arg(args, "top-blocks").and_then(|v| v.parse().ok()) { e.top_blocks = v; }
+    if let Some(v) = arg(args, "ptop-blocks").and_then(|v| v.parse().ok()) { e.prefill_top_blocks = v; }
+}
+
+/// Dual Chunk Attention: --dca=on|off|auto (auto: si el modelo lo declara y el contexto pasa de un trozo);
+/// --dca-chunk/--dca-local cambian los trozos (pruebas a escala pequeña).
+fn apply_dca(args: &[String], q: &mut Qwen2, n_total: usize) -> raycull_cuda::Result<bool> {
+    let mode = arg(args, "dca").unwrap_or_else(|| "auto".into());
+    let over = match (arg(args, "dca-chunk"), arg(args, "dca-local")) {
+        (Some(c), Some(l)) => Some((c.parse()?, l.parse()?)),
+        _ => None,
+    };
+    let on = match mode.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => match (over, q.cfg.dca()) {
+            (Some((c, l)), _) => n_total > c - l,
+            (None, Some((c, l, _))) => n_total > c - l,
+            _ => false,
+        },
+    };
+    if on {
+        q.enable_dca(over)?;
+    }
+    Ok(on)
+}
+
 /// Tokens por trozo de prefill (--cmax; 2048 por defecto).
 fn cmax_arg(args: &[String]) -> usize {
     arg(args, "cmax").and_then(|v| v.parse().ok()).unwrap_or(2048)
@@ -140,15 +169,18 @@ fn real_main() -> Result<()> {
             let (free0, _) = gpu.mem_info()?;
             let nmax = (ids.len() + 64).div_ceil(64) * 64;
             if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
+            apply_budget(&args, &mut ecfg);
             let keep = ecfg.keep;
+            let kmax_ix = ecfg.kmax_for(nmax);
             let mode = arg(&args, "mode").unwrap_or_else(|| "graph".into());
             let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Dense);
             let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
             let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args))?;
             q.use_graph = mode == "graph";
             if arg(&args, "dense").is_none() {
-                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, cmax_arg(&args), keep)?);
+                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
             }
+            apply_dca(&args, &mut q, nmax)?;
             let (free1, _) = gpu.mem_info()?;
             let t0 = std::time::Instant::now();
             let (mut next, _) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
@@ -202,12 +234,15 @@ fn real_main() -> Result<()> {
                 let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::SparseAll);
                 let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
                 if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
-                let keep = ecfg.keep;
+                apply_budget(&args, &mut ecfg);
+            let keep = ecfg.keep;
+            let kmax_ix = ecfg.kmax_for(nmax);
                 let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
                 // con dos niveles y prefill de tensor cores el KV va directo al anillo + arena (sin caché completa)
                 let native = tiered && pmode != PrefillMode::Fp32;
                 let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !native)?;
-                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, cmax_arg(&args), keep)?);
+                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
+                apply_dca(&args, &mut q, nmax)?;
                 if native {
                     q.enable_tier(&gpu, tier_cfg(&args), None)?;
                 }
@@ -268,23 +303,28 @@ fn real_main() -> Result<()> {
                 ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
             }
             if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
+            apply_budget(&args, &mut ecfg);
             let keep = ecfg.keep;
             let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
             let gpu = Gpu::new(0)?;
             let nmax = (ids.len() + ngen + 64).div_ceil(64) * 64;
+            let kmax_ix = ecfg.kmax_for(nmax);
             let (free0, _) = gpu.mem_info()?;
             let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !tiered)?;
-            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok()).unwrap_or_else(|| yarn_for(ids.len(), m.max_position_embeddings));
+            q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
+            let dca_on = apply_dca(&args, &mut q, nmax)?;
+            // con Dual Chunk Attention las posiciones de RoPE no pasan de chunk_size: sin YaRN (como vLLM)
+            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
             q.set_yarn(yarn)?;
-            q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, cmax_arg(&args), keep)?);
             if tiered {
                 q.enable_tier(&gpu, tier_cfg(&args), None)?;
             }
             let (free1, _) = gpu.mem_info()?;
             let (mut next, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
             let (free2, _) = gpu.mem_info()?;
-            println!("{} tokens (aguja en {:.0} %) · YaRN ×{} · prefill {:?} {:.1} s ({:.0} tok/s, lejano atendido {:.1} %) · VRAM {:.2} GiB (máx. en ingesta {:.2}) · RAM {:.2} GiB",
-                ids.len(), 100.0 * r["depth"].as_f64().unwrap_or(0.0), yarn, pmode, ps.seconds,
+            println!("{} tokens (aguja en {:.0} %) · YaRN ×{} · DCA {} · prefill {:?} {:.1} s ({:.0} tok/s, lejano atendido {:.1} %) · VRAM {:.2} GiB (máx. en ingesta {:.2}) · RAM {:.2} GiB",
+                ids.len(), 100.0 * r["depth"].as_f64().unwrap_or(0.0), yarn, if dca_on { "sí" } else { "no" }, pmode, ps.seconds,
                 ps.tokens as f64 / ps.seconds, 100.0 * ps.far_kept, gib((free0 - free1) as f64), gib((free0 - free2) as f64),
                 gib(q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0)));
             let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
@@ -328,7 +368,9 @@ fn real_main() -> Result<()> {
                         }
                         let nmax = (ctx + warm + steps + 64).div_ceil(64) * 64;
                         let (free0, _) = gpu.mem_info()?;
-                        let keep = ecfg.keep;
+                        apply_budget(&args, &mut ecfg);
+            let _keep = ecfg.keep;
+            let kmax_ix = ecfg.kmax_for(nmax);
                         let mut q = match Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 64, !tiered) {
                             Ok(q) => q,
                             Err(e) => {
@@ -338,7 +380,7 @@ fn real_main() -> Result<()> {
                         };
                         q.use_graph = mode == "graph";
                         if name != "densa" {
-                            q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 64, keep)?);
+                            q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, 64, kmax_ix)?);
                         }
                         if tiered {
                             if let Err(e) = q.enable_tier(&gpu, tier_cfg(&args), None) {
