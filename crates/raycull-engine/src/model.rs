@@ -665,7 +665,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (c as u32, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, nmax_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           null, 0i32, 0i32, null, 0i32, 0i32, 0i32, 0i32, 0i32, 1.0f32])?;
+                           null, 0i32, 0i32, null, 0i32, 0i32, 0i32, 0i32, 0i32, 1.0f32, 0i32])?;
             }
             if let (Some(ix), Some(li)) = (&self.index, li) {
                 // códigos int4 de los tokens nuevos (todas las cabezas KV) y arrastre de k_{t-1}
@@ -800,6 +800,9 @@ impl Qwen2 {
             if let Some(t) = &self.tier {
                 let nh = (t.kv.bytes / 2) as u64;
                 launch(&fh, (4096, 1, 1), (256, 1, 1), 0, s, kargs![t.kv.ptr, nh, -1.0f32, 1.0f32, 5u32])?;
+                let (n8, ns) = (t.hot8.bytes as u64, (t.hsc.bytes / 4) as u64);
+                launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![t.hot8.ptr, n8, 6u32])?;
+                memset_async(t.hsc.ptr, 0, ns as usize * 4, s)?;
             }
             if let Some(ix) = &self.index {
                 let nc = ix.codes.bytes as u64;
@@ -813,6 +816,24 @@ impl Qwen2 {
             t.fill_synthetic_arena();
         }
         Ok(())
+    }
+
+    /// Copia del arrastre del índice (k_{t-1} pre-RoPE por capa y cabeza), para rebobinar a una posición
+    /// (varias preguntas sobre el mismo documento: las posiciones siguientes se reescriben, el arrastre no).
+    pub fn index_carry_save(&self) -> Result<Vec<u8>> {
+        let ix = self.index.as_ref().ok_or("sin índice")?;
+        self.stream.sync()?;
+        self.side.sync()?;
+        let mut v = vec![0u8; ix.carry.bytes];
+        dtoh(&mut v, ix.carry.ptr)?;
+        Ok(v)
+    }
+
+    pub fn index_carry_restore(&self, v: &[u8]) -> Result<()> {
+        let ix = self.index.as_ref().ok_or("sin índice")?;
+        self.stream.sync()?;
+        self.side.sync()?;
+        htod(ix.carry.ptr, v)
     }
 
     /// Logits del último forward (f32, vocabulario completo).

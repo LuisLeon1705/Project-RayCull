@@ -234,6 +234,7 @@ impl Qwen2 {
                 }
             };
             let ld_i = ld as i32;
+            let sgn_i = ti.map(|t| (t * nkv) as i32).unwrap_or(0); // unidad global (signos de la rotación del arena)
             let sel_layer = sparse && memory && far;
             let (qpre_p, kpre_p) = match (&self.index, li) {
                 (Some(ix), Some(_)) => (if sel_layer { ix.qpre.ptr } else { null }, ix.kpre.ptr),
@@ -242,7 +243,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (c as u32, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           null, ring, sink_i, arena, nu, u0, start_i, dca_l, dca_cs, qtemp])?;
+                           null, ring, sink_i, arena, nu, u0, start_i, dca_l, dca_cs, qtemp, sgn_i])?;
             }
             if let (Some(ti), Some(t)) = (ti, &self.tier) {
                 let blocks = c.div_ceil(16);
@@ -352,7 +353,7 @@ impl Qwen2 {
                 unsafe {
                     launch(&self.k.prefill_tc, (ntiles as u32, nq as u32, 1), (128, 1, 1), 0, s,
                         kargs![qv, c_i, start_i, ck, cv, ld_i, ring, sink_i, stg_c, f_k, sel_p, kt_i, nt_i, self.attn_o.ptr,
-                               stg_mode, base, vb0, vb1, kp0, kp1, pf.st.ptr, ini, fin])?;
+                               stg_mode, base, vb0, vb1, kp0, kp1, pf.st.ptr, ini, fin, sgn_i])?;
                 }
             }
             if let Some(prev) = copied {

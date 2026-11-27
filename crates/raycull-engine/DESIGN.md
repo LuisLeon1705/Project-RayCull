@@ -112,6 +112,10 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
   bloqueada, presupuesto fijo de bloques en decode y prefill, prefill con VRAM constante (gather de los bloques
   elegidos / segmentos con estado LSE) y Dual Chunk Attention validada frente a PyTorch. La aguja se recupera a
   256K, 512K y 1M de texto real con ≤ 6,95 GiB de VRAM y ~43 tok/s de decode a 1M.
+- **Arena rotado (hecho, `results/turboquant.md`):** tesela v3 con rotación Walsh-Hadamard y signos por unidad.
+  K en int8 rotada y V en 3 bits rotada: 180 B por token y unidad, con 5× menos KL que la v2 en el 7B. Medido: K a
+  3–4 bits rompe el modelo. La caché caliente pasa a int8 rotada: 8K tokens por unidad caben a 1M. Batería
+  multi-aguja preparada (`scripts/bateria_multiaguja.ps1`).
 - **E6:** varios flujos (micro-lotes), amortizando la lectura de pesos.
 - **Q (paralelo, Python):** índice por token para las 24 capas y validación de calidad de `sparse-all`.
   Decide el preset por defecto.

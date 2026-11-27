@@ -5,6 +5,7 @@
 //!   raycull compare --ref=results/ref_N.json [--a=vram:fp32] [--b=tier:fp32]   dos configuraciones con los mismos tokens
 //!                    (KV vram|tier : prefill fp32|dense|sparse; tiercheck = alias con los valores por defecto)
 //!   raycull longctx --file=py/data/long/niah_N_S.json [--prefill=sparse|dense] [--pkeep=0.05] [--vram=1] [--gen=24]
+//!   raycull multineedle --file=py/data/long/multi_N_K_S.json [...]   una ingesta y una pregunta por aguja (rebobinando)
 //!   raycull bench [--ctx=a,b] [--configs=densa,sparse-all,tier] [--modes=legacy,graph] [--hot=32768]
 use raycull_cuda::{Gpu, Result};
 use raycull_engine::model::{PrefillMode, Qwen2, TokIndexGpu};
@@ -307,7 +308,8 @@ fn real_main() -> Result<()> {
             let keep = ecfg.keep;
             let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
             let gpu = Gpu::new(0)?;
-            let nmax = (ids.len() + ngen + 64).div_ceil(64) * 64;
+            // --nmax reserva la caché para más contexto que el prompt (prueba de que caben los búferes de 1M)
+            let nmax = arg(&args, "nmax").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).max((ids.len() + ngen + 64).div_ceil(64) * 64);
             let kmax_ix = ecfg.kmax_for(nmax);
             let (free0, _) = gpu.mem_info()?;
             let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !tiered)?;
@@ -339,6 +341,66 @@ fn real_main() -> Result<()> {
             println!("decode {:.1} tok/s · {}", (ngen - 1) as f64 / dt, tier_report(&q, st0));
             println!("respuesta esperada {answer} · cifras generadas {d:?} · {}", if d.starts_with(&answer) { "RECUPERADA" } else { "fallo" });
             println!("tokens: {got:?}");
+        }
+        "multineedle" => {
+            // Varias agujas en un mismo documento (py/long_multi.py): una sola ingesta y, por aguja, la pregunta
+            // forzada token a token + generación voraz, rebobinando después a la posición final del documento.
+            let file = arg(&args, "file").ok_or("falta --file=py/data/long/multi_N_K_S.json")?;
+            let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let ids = read_ids(&r["ids"]);
+            let needles = r["needles"].as_array().ok_or("sin 'needles'")?.clone();
+            let questions: Vec<Vec<u32>> = r["questions"].as_array().ok_or("sin 'questions'")?.iter().map(read_ids).collect();
+            let ngen: usize = arg(&args, "gen").and_then(|v| v.parse().ok()).unwrap_or(12);
+            let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Sparse);
+            let mut ecfg = EngineConfig::preset(Preset::SparseAll, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
+            apply_budget(&args, &mut ecfg);
+            let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(ecfg.keep);
+            let gpu = Gpu::new(0)?;
+            let qmax = questions.iter().map(|q| q.len()).max().unwrap_or(0);
+            let nmax = (ids.len() + qmax + ngen + 64).div_ceil(64) * 64;
+            let kmax_ix = ecfg.kmax_for(nmax);
+            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), false)?;
+            q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
+            let dca_on = apply_dca(&args, &mut q, nmax)?;
+            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
+            q.set_yarn(yarn)?;
+            q.enable_tier(&gpu, tier_cfg(&args), None)?;
+            let (_, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
+            println!("{} tokens · {} agujas · DCA {} · YaRN ×{yarn} · ingesta {:.1} s ({:.0} tok/s) · RAM {:.2} GiB",
+                ids.len(), needles.len(), if dca_on { "sí" } else { "no" }, ps.seconds, ps.tokens as f64 / ps.seconds,
+                gib(q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0)));
+            let carry = q.index_carry_save()?;
+            let n = ids.len();
+            let (mut ok, mut steps, mut tsteps) = (0usize, 0usize, 0f64);
+            let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
+            for (nd, qs) in needles.iter().zip(&questions) {
+                q.index_carry_restore(&carry)?;
+                let t0 = std::time::Instant::now();
+                let mut pos = n;
+                let mut next = 0;
+                for &t in qs {
+                    next = q.step(t, pos)?;
+                    pos += 1;
+                }
+                let mut got = vec![next];
+                for _ in 0..ngen - 1 {
+                    next = q.step(next, pos)?;
+                    pos += 1;
+                    got.push(next);
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                steps += qs.len() + ngen - 1;
+                tsteps += dt;
+                let want = nd["value"].as_str().unwrap_or("");
+                let d = digits(&got);
+                let hit = d.starts_with(want);
+                ok += hit as usize;
+                println!("  profundidad {:>5.1} % · esperado {want} · cifras {d:<12} · {}", 100.0 * nd["depth"].as_f64().unwrap_or(0.0),
+                    if hit { "RECUPERADA" } else { "fallo" });
+            }
+            println!("aciertos {ok}/{} · {:.1} tok/s en preguntas y respuestas · {}", needles.len(), steps as f64 / tsteps, tier_report(&q, st0));
         }
         "bench" => {
             // Velocidad de decode a contexto largo con KV sintético (sin prefill).

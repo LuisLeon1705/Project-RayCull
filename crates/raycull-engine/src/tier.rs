@@ -19,10 +19,64 @@ use std::time::Instant;
 
 /// Posiciones del anillo además del sumidero: ≥ trozo de prefill + ventana + S − 1 (potencia de 2).
 pub const RING: usize = 4096;
-/// Tesela (bloque de 16 tokens, una unidad): Kᵀ[D][16] int8 | V[16][D/2] int4 con signo | escK[16] f16 | escV[16] f16.
-/// Bytes de una tesela para head_dim `d`.
+/// Tesela v3 (bloque de 16 tokens, una unidad): K[16][D] int8 | V[16][3D/8] | escK[16] f16 | escV[16] f16, con K y V
+/// rotados (Walsh-Hadamard + signos de la unidad); K en int8 (absmax/127) y V en códigos de 3 bits (Lloyd-Max
+/// N(0,1), escala = RMS). 180 B por token y unidad con D = 128.
 pub const fn tile_bytes(d: usize) -> usize {
-    24 * d + 64
+    16 * d + 6 * d + 64
+}
+
+/// Niveles de Lloyd-Max para N(0,1) (código 0..7).
+pub const TQ_LEVELS: [f32; 8] = [-2.1520, -1.3440, -0.7560, -0.2451, 0.2451, 0.7560, 1.3440, 2.1520];
+
+fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Signo ±1 de la dimensión i de la unidad u (el mismo hash que `tq_sign` en step.cuh).
+pub fn tq_sign(u: usize, i: usize) -> f32 {
+    if hash32((u as u32).wrapping_mul(0x9E37_79B1) ^ (i as u32).wrapping_mul(0x85EB_CA77) ^ 0x2545_F491) & 1 != 0 { -1.0 } else { 1.0 }
+}
+
+/// Walsh-Hadamard normalizada en el sitio (longitud potencia de 2); es su propia inversa.
+pub fn fwht(x: &mut [f32]) {
+    let n = x.len();
+    let mut h = 1;
+    while h < n {
+        for i0 in (0..n).step_by(2 * h) {
+            for i in i0..i0 + h {
+                let (a, b) = (x[i], x[i + h]);
+                x[i] = a + b;
+                x[i + h] = a - b;
+            }
+        }
+        h *= 2;
+    }
+    let s = 1.0 / (n as f32).sqrt();
+    for v in x.iter_mut() {
+        *v *= s;
+    }
+}
+
+/// Rotación del arena para la unidad u: y = H·diag(s)·x.
+pub fn tq_rotate(u: usize, x: &mut [f32]) {
+    for (i, v) in x.iter_mut().enumerate() {
+        *v *= tq_sign(u, i);
+    }
+    fwht(x);
+}
+
+/// Inversa: x = diag(s)·H·y.
+pub fn tq_unrotate(u: usize, y: &mut [f32]) {
+    fwht(y);
+    for (i, v) in y.iter_mut().enumerate() {
+        *v *= tq_sign(u, i);
+    }
 }
 /// Cabecera del pedido (floats) antes de q.
 pub const REQ_HDR: usize = 16;
@@ -93,7 +147,11 @@ pub struct Tier {
     pub nbmax: usize,
     pub kmax: usize,
     pub nblk_abs: usize,
-    pub kv: DevBuf,       // [nt][K|V][NKV][ld][D] bf16
+    pub kv: DevBuf,       // anillo [nt][K|V][NKV][ld][D] bf16
+    /// Caché caliente en int8 [nt][K|V][NKV][hrows][D] con escala por fila [nt][K|V][NKV][hrows] f32.
+    pub hot8: DevBuf,
+    pub hsc: DevBuf,
+    pub hrows: usize,
     pub blk2slot: DevBuf, // [nt][NKV][nbmax] i32
     pub arena: HostBuf,   // [nblk_abs][nu] teselas
     pub req: HostBuf,
@@ -119,7 +177,8 @@ impl Tier {
         let tile = tile_bytes(d);
         let slots = cfg.hot_tokens.div_ceil(16);
         let near = sink + RING;
-        let ld = near + slots * 16;
+        let ld = near; // el búfer bf16 solo guarda el anillo; las ranuras calientes van en int8 aparte
+        let hrows = slots * 16;
         let nbmax = nmax / 16;
         let nblk_abs = nmax.div_ceil(16);
         let nu = nkv * nt;
@@ -132,6 +191,9 @@ impl Tier {
             .map_err(|e| format!("arena en RAM de {:.2} GiB: {e}", arena_bytes as f64 / (1u64 << 30) as f64))?;
         Ok(Self {
             kv: gpu.alloc(nt * 2 * nkv * ld * d * 2)?,
+            hot8: gpu.alloc(nt * 2 * nkv * hrows * d)?,
+            hsc: gpu.alloc(nt * 2 * nkv * hrows * 4)?,
+            hrows,
             blk2slot: gpu.alloc(nt * nkv * nbmax * 4)?,
             arena,
             req: mapped(gpu, nt * req_stride)?,
@@ -163,7 +225,14 @@ impl Tier {
 
     /// Bytes de VRAM propios del nivel (anillo + caché caliente + blk2slot).
     pub fn vram_bytes(&self) -> usize {
-        self.kv.bytes + self.blk2slot.bytes
+        self.kv.bytes + self.hot8.bytes + self.hsc.bytes + self.blk2slot.bytes
+    }
+
+    /// Caché caliente int8 de la capa `ti`: (K, V, escalas K, escalas V).
+    pub fn hot_ptrs(&self, ti: usize) -> (u64, u64, u64, u64) {
+        let per = self.nkv * self.hrows;
+        (self.hot8.at(ti * 2 * per * self.d), self.hot8.at((ti * 2 + 1) * per * self.d),
+         self.hsc.at(ti * 2 * per * 4), self.hsc.at((ti * 2 + 1) * per * 4))
     }
 
     /// (K, V) de la capa `ti` en VRAM; la cabeza g empieza en `g·ld` tokens.
@@ -414,6 +483,8 @@ impl WorkerCtx {
                 for d in 0..D {
                     qv[h / G][h % G][d] = unsafe { std::ptr::read_volatile(reqf.add(REQ_HDR + (v * nq + h) * D + d)) } * sc;
                 }
+                // el arena guarda K rotado: se rota q una vez (q·k se conserva)
+                tq_rotate(ti * nkv + h / G, &mut qv[h / G][h % G]);
             }
         }
         let respf = (self.resp + ti * self.resp_stride) as *mut f32;
@@ -519,6 +590,8 @@ impl WorkerCtx {
                     }
                 }
                 let h = g * G + j;
+                // acc está en el espacio rotado (V rotado): una sola des-rotación por cabeza
+                tq_unrotate(ti * nkv + g, &mut acc);
                 unsafe {
                     let o = respf.add(h * (2 + D));
                     *o = m;
@@ -580,21 +653,8 @@ unsafe fn ld_i8(p: *const i8) -> __m256 {
 #[repr(C, align(32))]
 struct Rows<const D: usize>([[f32; D]; 16]);
 
-/// Byte de V int4 → (dimensión par, impar) como f32 con signo.
-static NIB: [[f32; 2]; 256] = {
-    let mut t = [[0f32; 2]; 256];
-    let mut b = 0;
-    while b < 256 {
-        let lo = (b & 15) as i32;
-        let hi = (b >> 4) as i32;
-        t[b] = [(if lo >= 8 { lo - 16 } else { lo }) as f32, (if hi >= 8 { hi - 16 } else { hi }) as f32];
-        b += 1;
-    }
-    t
-};
-
-/// Pide a la caché las 34 líneas de una tesela (el acceso a teselas es aleatorio: sin esto cada una
-/// paga la latencia de DRAM).
+/// Pide a la caché las líneas de una tesela (el acceso a teselas es aleatorio: sin esto cada una paga la
+/// latencia de DRAM).
 #[inline]
 unsafe fn prefetch_tile(p: *const u8, tile: usize) {
     let mut o = 0;
@@ -604,50 +664,64 @@ unsafe fn prefetch_tile(p: *const u8, tile: usize) {
     }
 }
 
-/// Actualiza el estado de las 7 consultas `q` (ya escaladas por 1/√D) con un bloque de 16 tokens del arena.
+/// Descomprime una fila de la tesela v3 (D códigos de 3 bits) a `out` × escala: 8 códigos por 3 bytes,
+/// desplazados con srlv y traducidos con permutevar sobre los 8 niveles en un registro.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn decode_row<const D: usize>(p: *const u8, scale: f32, out: *mut f32) {
+    let lv = _mm256_loadu_ps(TQ_LEVELS.as_ptr());
+    let sh = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    let m7 = _mm256_set1_epi32(7);
+    let sv = _mm256_set1_ps(scale);
+    for g in 0..D / 8 {
+        let w = (p.add(3 * g) as *const u32).read_unaligned() & 0x00ff_ffff;
+        let idx = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(w as i32), sh), m7);
+        _mm256_storeu_ps(out.add(8 * g), _mm256_mul_ps(_mm256_permutevar8x32_ps(lv, idx), sv));
+    }
+}
+
+/// Actualiza el estado de las 7 consultas `q` con un bloque de 16 tokens del arena (tesela v3). `q` debe venir
+/// escalada por 1/√D y rotada con la rotación de la unidad (`tq_rotate`); el acumulador queda en el espacio
+/// rotado (se des-rota una vez al final con `tq_unrotate`).
 ///
 /// # Safety
 /// `tile` debe apuntar a una tesela válida de `tile_bytes(D)` bytes; requiere AVX2 + FMA + F16C. D múltiplo de 8, ≤ 128.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, st: &mut PState<D>) {
-    let k = tile as *const i8; // Kᵀ [D][16]
-    let v = tile.add(16 * D); // V int4 [16][D/2]
+    let qb3 = 3 * D / 8;
+    let k = tile as *const i8;
+    let v = tile.add(16 * D);
     // escalas f16 → f32
-    let sch = tile.add(24 * D) as *const __m128i;
+    let sch = tile.add(16 * D + 16 * qb3) as *const __m128i;
     let mut scf = [0f32; 32];
     for i in 0..4 {
         _mm256_storeu_ps(scf.as_mut_ptr().add(8 * i), _mm256_cvtph_ps(_mm_loadu_si128(sch.add(i))));
     }
-    let sc = scf.as_ptr();
-    // puntuaciones de 16 tokens por cabeza: dos vectores de 8 tokens, sin sumas horizontales
-    let mut slo = [_mm256_setzero_ps(); G];
-    let mut shi = [_mm256_setzero_ps(); G];
-    for (j0, j1) in [(0usize, 4usize), (4, G)] {
-        for c in 0..D {
-            let col = k.add(c * 16);
-            let (klo, khi) = (ld_i8(col), ld_i8(col.add(8)));
-            for j in j0..j1 {
-                let qv = _mm256_broadcast_ss(&q[j][c]);
-                slo[j] = _mm256_fmadd_ps(qv, klo, slo[j]);
-                shi[j] = _mm256_fmadd_ps(qv, khi, shi[j]);
-            }
-        }
-    }
-    let (kslo, kshi) = (_mm256_loadu_ps(sc), _mm256_loadu_ps(sc.add(8)));
+    let mut kf = Rows([[0f32; D]; 16]);
     let mut vf = Rows([[0f32; D]; 16]);
     for t in 0..16 {
-        let vs = *sc.add(16 + t);
-        let row = vf.0[t].as_mut_ptr();
-        let vb = v.add(t * D / 2);
-        for c in 0..D / 2 {
-            let [lo, hi] = NIB[*vb.add(c) as usize];
-            *row.add(2 * c) = lo * vs;
-            *row.add(2 * c + 1) = hi * vs;
+        let ks = _mm256_set1_ps(scf[t]);
+        for c in 0..D / 8 {
+            _mm256_store_ps(kf.0[t].as_mut_ptr().add(8 * c), _mm256_mul_ps(ld_i8(k.add(t * D + 8 * c)), ks));
+        }
+        decode_row::<D>(v.add(t * qb3), scf[16 + t], vf.0[t].as_mut_ptr());
+    }
+    // puntuaciones q_j·k_t en el espacio rotado
+    let mut s = [[0f32; 16]; G];
+    for t in 0..16 {
+        let kr = kf.0[t].as_ptr();
+        for j in 0..G {
+            let qj = q[j].as_ptr();
+            let mut a = _mm256_mul_ps(_mm256_loadu_ps(qj), _mm256_load_ps(kr));
+            for c in 1..D / 8 {
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(qj.add(8 * c)), _mm256_load_ps(kr.add(8 * c)), a);
+            }
+            s[j][t] = hsum(a);
         }
     }
     for j in 0..G {
-        let s0 = _mm256_mul_ps(slo[j], kslo);
-        let s1 = _mm256_mul_ps(shi[j], kshi);
+        let s0 = _mm256_loadu_ps(s[j].as_ptr());
+        let s1 = _mm256_loadu_ps(s[j].as_ptr().add(8));
         let mb = hmax(_mm256_max_ps(s0, s1));
         let mn = st.m[j].max(mb);
         let cf = (st.m[j] - mn).exp();
@@ -683,63 +757,103 @@ pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, s
 mod tests {
     use super::*;
 
+    /// Codifica K como arena_put en la GPU (rotación + int8 absmax/127, escala en f16).
+    fn encode_k(u: usize, x: &[f32], out: &mut [u8]) -> f32 {
+        let mut y = x.to_vec();
+        tq_rotate(u, &mut y);
+        let am = y.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-8);
+        let sc = am / 127.0;
+        for (o, v) in out.iter_mut().zip(&y) {
+            *o = ((v / sc).round() as i32).clamp(-127, 127) as i8 as u8;
+        }
+        half::f16::from_f32(sc).to_f32()
+    }
+
+    /// Codifica V como arena_put en la GPU (rotación + 3 bits + escala RMS en f16).
+    fn encode(u: usize, x: &[f32], out: &mut [u8]) -> f32 {
+        let mut y = x.to_vec();
+        tq_rotate(u, &mut y);
+        let d = y.len();
+        let sc = half::f16::from_f32(((y.iter().map(|v| v * v).sum::<f32>() / d as f32).sqrt()).max(1e-8)).to_f32();
+        let th = [-1.7479f32, -1.0500, -0.5005, 0.0, 0.5005, 1.0500, 1.7479];
+        let codes: Vec<u32> = y.iter().map(|v| th.iter().filter(|&&t| v / sc > t).count() as u32).collect();
+        for g in 0..d / 8 {
+            let w: u32 = (0..8).map(|j| codes[8 * g + j] << (3 * j)).sum();
+            out[3 * g..3 * g + 3].copy_from_slice(&w.to_le_bytes()[..3]);
+        }
+        sc
+    }
+
     fn check<const D: usize>() {
         let tile = tile_bytes(D);
+        let qb3 = 3 * D / 8;
+        let u = 5;
         let mut x = 7u32;
         let mut r = move || {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            x
+            (x % 2000) as f32 / 1000.0 - 1.0
         };
         let nblk = 3;
         let mut tiles = vec![0u8; nblk * tile];
+        // referencia: K/V tal como los reconstruye un decodificador escalar (des-rotados)
+        let mut keys = Vec::new();
+        let mut vals = Vec::new();
+        let mut errs = (0f32, 0f32);
         for t in 0..nblk {
             let p = &mut tiles[t * tile..(t + 1) * tile];
-            for b in p[..24 * D].iter_mut() {
-                *b = (r() % 255) as u8;
-            }
-            for i in 0..32 {
-                let f = half::f16::from_f32(0.003 + (r() % 100) as f32 * 1e-4 + if i >= 16 { 0.05 } else { 0.0 });
-                p[24 * D + 2 * i..24 * D + 2 * i + 2].copy_from_slice(&f.to_le_bytes());
+            for tt in 0..16 {
+                for isv in 0..2 {
+                    let vec: Vec<f32> = (0..D).map(|i| r() * if i % 7 == 0 { 3.0 } else { 1.0 }).collect();
+                    let (off, len) = if isv == 0 { (tt * D, D) } else { (16 * D + tt * qb3, qb3) };
+                    let sc = if isv == 0 { encode_k(u, &vec, &mut p[off..off + len]) } else { encode(u, &vec, &mut p[off..off + len]) };
+                    let so = 16 * D + 16 * qb3 + 2 * (isv * 16 + tt);
+                    p[so..so + 2].copy_from_slice(&half::f16::from_f32(sc).to_le_bytes());
+                    let mut y: Vec<f32> = (0..D)
+                        .map(|i| {
+                            if isv == 0 {
+                                return (p[off + i] as i8) as f32 * sc;
+                            }
+                            let g = i / 8;
+                            let w = u32::from_le_bytes([p[off + 3 * g], p[off + 3 * g + 1], p[off + 3 * g + 2], 0]);
+                            TQ_LEVELS[((w >> (3 * (i % 8))) & 7) as usize] * sc
+                        })
+                        .collect();
+                    tq_unrotate(u, &mut y);
+                    errs.0 += vec.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+                    errs.1 += vec.iter().map(|a| a * a).sum::<f32>();
+                    if isv == 0 { keys.push(y) } else { vals.push(y) }
+                }
             }
         }
+        // error de reconstrucción medio (K int8 ~0,01, V 3 bits ~0,18 tras la rotación)
+        assert!((errs.0 / errs.1).sqrt() < 0.2, "error relativo {}", (errs.0 / errs.1).sqrt());
         let mut q = [[0f32; D]; G];
-        for row in q.iter_mut() {
-            for v in row.iter_mut() {
-                *v = ((r() % 2000) as f32 / 1000.0 - 1.0) * 0.5 * (64.0 / D as f32).sqrt();
+        let mut qr = [[0f32; D]; G];
+        for j in 0..G {
+            for d in 0..D {
+                q[j][d] = r() * 0.5 * (64.0 / D as f32).sqrt();
             }
+            qr[j] = q[j];
+            tq_rotate(u, &mut qr[j]);
         }
         let mut st = PState::<D>::new();
         for t in 0..nblk {
-            unsafe { attend_block(&q, tiles[t * tile..].as_ptr(), &mut st) };
+            unsafe { attend_block(&qr, tiles[t * tile..].as_ptr(), &mut st) };
         }
-        // referencia escalar
         for j in 0..G {
-            let mut sc = Vec::new();
-            let mut vals = Vec::new();
-            for t in 0..nblk {
-                let p = &tiles[t * tile..(t + 1) * tile];
-                let f = |i: usize| half::f16::from_le_bytes(p[24 * D + 2 * i..24 * D + 2 * i + 2].try_into().unwrap()).to_f32();
-                let nib = |b: u8, hi: bool| -> f32 {
-                    let x = if hi { b >> 4 } else { b & 15 } as i32;
-                    (if x >= 8 { x - 16 } else { x }) as f32
-                };
-                for tt in 0..16 {
-                    let k: f32 = (0..D).map(|d| q[j][d] * (p[d * 16 + tt] as i8) as f32).sum::<f32>() * f(tt);
-                    sc.push(k);
-                    vals.push((0..D).map(|d| nib(p[16 * D + tt * D / 2 + d / 2], d % 2 == 1) * f(16 + tt)).collect::<Vec<f32>>());
-                }
-            }
+            let sc: Vec<f32> = keys.iter().map(|k| (0..D).map(|d| q[j][d] * k[d]).sum::<f32>()).collect();
             let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let w: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
             let l: f32 = w.iter().sum();
             let o: Vec<f32> = (0..D).map(|d| vals.iter().zip(&w).map(|(v, wi)| v[d] * wi).sum::<f32>() / l).collect();
-            assert!((st.m[j] - m).abs() < 1e-4 * (1.0 + m.abs()), "m {} vs {}", st.m[j], m);
-            assert!((st.l[j] - l).abs() / l < 1e-4);
+            assert!((st.m[j] - m).abs() < 1e-3 * (1.0 + m.abs()), "m {} vs {}", st.m[j], m);
+            assert!((st.l[j] - l).abs() / l < 1e-3);
+            let mut got: Vec<f32> = st.acc[j].iter().map(|a| a / st.l[j]).collect();
+            tq_unrotate(u, &mut got);
             for d in 0..D {
-                let got = st.acc[j][d] / st.l[j];
-                assert!((got - o[d]).abs() < 1e-3 * (1.0 + o[d].abs()), "o[{d}] {got} vs {}", o[d]);
+                assert!((got[d] - o[d]).abs() < 2e-3 * (1.0 + o[d].abs()), "o[{d}] {} vs {}", got[d], o[d]);
             }
         }
     }
@@ -748,5 +862,19 @@ mod tests {
     fn avx2_block_matches_scalar() {
         check::<64>();
         check::<128>();
+    }
+
+    #[test]
+    fn rotation_is_orthogonal() {
+        let mut x: Vec<f32> = (0..128).map(|i| (i as f32 * 0.37).sin()).collect();
+        let y0 = x.clone();
+        let n0: f32 = x.iter().map(|v| v * v).sum();
+        tq_rotate(3, &mut x);
+        let n1: f32 = x.iter().map(|v| v * v).sum();
+        assert!((n0 - n1).abs() < 1e-3);
+        tq_unrotate(3, &mut x);
+        for (a, b) in x.iter().zip(&y0) {
+            assert!((a - b).abs() < 1e-5);
+        }
     }
 }

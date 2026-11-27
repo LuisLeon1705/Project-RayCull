@@ -1,0 +1,50 @@
+== 0.5B vram:dense vs tier:dense
+tier:dense     prefill 1.57 s (12726 tok/s, lejano atendido 100.0 %) aciertos 77.0 % · fallos a CPU 27/capa · promovidos 27/capa · CPU 12 µs/capa (pedido+LRU 3, atención 7)
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 2.416 (en el top-1: 0.589)
+KL(A‖B) media 0.01230 nats · ΔNLL del token de referencia (B − A) -0.0286 nats/token
+B tier:dense  : [220, 18, 18, 16, 21, 20, 20, 19, 382, 14582, 25, 3555, 374, 279, 3281, 315, 279, 1809, 1948, 8224, 1378, 7263, 5267, 16141]
+== 0.5B vram:dense vs tier:sparse
+tier:sparse    prefill 1.01 s (19759 tok/s, lejano atendido 5.0 %) aciertos 76.6 % · fallos a CPU 28/capa · promovidos 28/capa · CPU 11 µs/capa (pedido+LRU 3, atención 6)
+20000 tokens de prompt · argmax igual en 22/24 pasos (continuación forzada) · |Δlogit| máx 4.912 (en el top-1: 2.154)
+KL(A‖B) media 0.03865 nats · ΔNLL del token de referencia (B − A) -0.0626 nats/token
+B tier:sparse : [220, 18, 18, 16, 21, 20, 20, 19, 382, 14582, 25, 3555, 374, 8224, 15274, 315, 279, 1809, 1948, 8224, 1378, 7263, 5267, 16141]
+== 7B vram:sparse vs tier:sparse (5%)
+tier:sparse    prefill 9.79 s (2042 tok/s, lejano atendido 5.0 %) aciertos 88.1 % · fallos a CPU 28/capa · promovidos 28/capa · CPU 33 µs/capa (pedido+LRU 12, atención 15)
+20000 tokens de prompt · argmax igual en 23/24 pasos (continuación forzada) · |Δlogit| máx 1.271 (en el top-1: 0.718)
+KL(A‖B) media 0.00272 nats · ΔNLL del token de referencia (B − A) -0.0120 nats/token
+B tier:sparse : [220, 24, 23, 19, 17, 16, 18, 16, 13, 151645, 151644, 88174, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644]
+== 7B vram:sparse vs tier:sparse (128 bloques)
+tier:sparse    prefill 10.80 s (1853 tok/s, lejano atendido 35.4 %) aciertos 89.8 % · fallos a CPU 52/capa · promovidos 52/capa · CPU 40 µs/capa (pedido+LRU 10, atención 23)
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 2.302 (en el top-1: 0.676)
+KL(A‖B) media 0.00450 nats · ΔNLL del token de referencia (B − A) -0.0046 nats/token
+B tier:sparse : [220, 24, 23, 19, 17, 16, 18, 16, 13, 151645, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644]
+== 0.5B vram:dense vs tier:dense [caché int8]
+tier:dense     prefill 1.57 s (12738 tok/s, lejano atendido 100.0 %) aciertos 77.0 % · fallos a CPU 27/capa · promovidos 27/capa · CPU 12 µs/capa (pedido+LRU 3, atención 7)
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 2.189 (en el top-1: 0.617)
+KL(A‖B) media 0.00697 nats · ΔNLL del token de referencia (B − A) -0.0110 nats/token
+B tier:dense  : [220, 18, 18, 16, 21, 20, 20, 19, 382, 14582, 25, 3555, 374, 279, 3281, 315, 279, 1809, 1948, 8224, 1378, 7263, 5267, 16141]
+== 7B vram:sparse vs tier:sparse (5%) [caché int8]
+tier:sparse    prefill 9.70 s (2062 tok/s, lejano atendido 5.0 %) aciertos 88.1 % · fallos a CPU 28/capa · promovidos 28/capa · CPU 32 µs/capa (pedido+LRU 11, atención 15)
+20000 tokens de prompt · argmax igual en 23/24 pasos (continuación forzada) · |Δlogit| máx 3.146 (en el top-1: 0.900)
+KL(A‖B) media 0.00506 nats · ΔNLL del token de referencia (B − A) +0.0009 nats/token
+B tier:sparse : [220, 24, 23, 19, 17, 16, 18, 16, 13, 151645, 151644, 88174, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644]
+== 7B vram:sparse vs tier:sparse (128 bloques) [caché int8]
+tier:sparse    prefill 10.74 s (1862 tok/s, lejano atendido 35.4 %) aciertos 89.8 % · fallos a CPU 52/capa · promovidos 52/capa · CPU 43 µs/capa (pedido+LRU 12, atención 25)
+20000 tokens de prompt · argmax igual en 21/24 pasos (continuación forzada) · |Δlogit| máx 6.695 (en el top-1: 1.737)
+KL(A‖B) media 0.05624 nats · ΔNLL del token de referencia (B − A) +0.0811 nats/token
+B tier:sparse : [220, 24, 23, 19, 17, 16, 18, 16, 13, 151645, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151645, 151645, 151645]
+== 0.5B vram:dense vs tier:dense [caché int8 rotada]
+tier:dense     prefill 1.57 s (12718 tok/s, lejano atendido 100.0 %) aciertos 77.0 % · fallos a CPU 27/capa · promovidos 27/capa · CPU 15 µs/capa (pedido+LRU 6, atención 7)
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 2.356 (en el top-1: 0.737)
+KL(A‖B) media 0.01362 nats · ΔNLL del token de referencia (B − A) -0.0318 nats/token
+B tier:dense  : [220, 18, 18, 16, 21, 20, 20, 19, 382, 14582, 25, 3555, 374, 279, 3281, 315, 279, 1809, 1948, 8224, 1378, 7263, 5267, 16141]
+== 7B vram:sparse vs tier:sparse (5%) [caché int8 rotada]
+tier:sparse    prefill 9.66 s (2071 tok/s, lejano atendido 5.0 %) aciertos 88.1 % · fallos a CPU 28/capa · promovidos 28/capa · CPU 40 µs/capa (pedido+LRU 18, atención 15)
+20000 tokens de prompt · argmax igual en 22/24 pasos (continuación forzada) · |Δlogit| máx 2.153 (en el top-1: 1.237)
+KL(A‖B) media 0.00346 nats · ΔNLL del token de referencia (B − A) -0.0168 nats/token
+B tier:sparse : [220, 24, 23, 19, 17, 16, 18, 16, 13, 151645, 151644, 88174, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644]
+== 7B vram:sparse vs tier:sparse (128 bloques) [caché int8 rotada]
+tier:sparse    prefill 10.85 s (1843 tok/s, lejano atendido 35.4 %) aciertos 89.8 % · fallos a CPU 52/capa · promovidos 52/capa · CPU 37 µs/capa (pedido+LRU 10, atención 21)
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 1.890 (en el top-1: 1.032)
+KL(A‖B) media 0.00595 nats · ΔNLL del token de referencia (B − A) +0.0067 nats/token
+B tier:sparse : [220, 24, 23, 19, 17, 16, 18, 16, 13, 151645, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644]

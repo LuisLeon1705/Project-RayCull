@@ -73,7 +73,7 @@ impl Qwen2 {
             unsafe {
                 launch(&self.k.qkv, (1, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
-                           dynp, ring, sink_i, arena, nu, u0, 0i32, dca_l, dca_cs, 1.0f32])?;
+                           dynp, ring, sink_i, arena, nu, u0, 0i32, dca_l, dca_cs, 1.0f32, u0])?;
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
             if let (Some(ix), Some(li)) = (&self.index, li) {
@@ -134,10 +134,17 @@ impl Qwen2 {
                 let region = if npass == 1 { -1i32 } else { pass as i32 };
                 let qv = self.qrot.at(pass * nq * d * 4);
                 let (soff, sstr) = ((pass * spp) as i32, splits as i32);
+                let (hk, hv, hks, hvs, hrows, hot_u) = match (ti, &self.tier) {
+                    (Some(ti), Some(t)) => {
+                        let (a, b, c, d2) = t.hot_ptrs(ti);
+                        (a, b, c, d2, t.hrows as i32, (ti * nkv) as i32)
+                    }
+                    _ => (null, null, null, null, 0i32, 0i32),
+                };
                 unsafe {
                     launch(&self.k.decode_blk, (spp as u32, nkv as u32, 1), (128, 1, 1), 0, s,
                         kargs![qv, ck, cv, ld_i, blist, kmax_i, nblk, badd, sink_i, ring, dynp, self.pm.ptr, self.pl.ptr, self.pacc.ptr,
-                               region, dca_l, bpos, soff, sstr])?;
+                               region, dca_l, bpos, soff, sstr, hk, hv, hks, hvs, hrows, hot_u])?;
                 }
             }
             match (ti, &self.tier, pruned) {
@@ -148,9 +155,10 @@ impl Qwen2 {
                     // promociones a la caché caliente en el stream lateral (fuera de la ruta crítica)
                     self.evs[l].record(s)?;
                     self.side.wait(&self.evs[l])?;
-                    let (nu_i, u0_i, sinkb, hot0, nbm) = (t.nu as i32, (ti * nkv) as i32, (e.sink / 16) as i32, t.near as i32, t.nbmax as i32);
+                    let (nu_i, u0_i, sinkb, hrows, nbm) = (t.nu as i32, (ti * nkv) as i32, (e.sink / 16) as i32, t.hrows as i32, t.nbmax as i32);
+                    let (hk, hv, hks, hvs) = t.hot_ptrs(ti);
                     launch(&self.k.promote, ((nkv * t.cfg.promote_max).max(1) as u32, 1, 1), (256, 1, 1), 0, &self.side,
-                        kargs![t.promo_dptr(ti), t.arena.dptr, nu_i, u0_i, sinkb, ck, cv, ld_i, hot0, t.blk2slot_ptr(ti), nbm])?;
+                        kargs![t.promo_dptr(ti), t.arena.dptr, nu_i, u0_i, sinkb, hk, hv, hks, hvs, hrows, t.blk2slot_ptr(ti), nbm])?;
                 },
                 _ => unsafe {
                     launch(&self.k.reduce, (nq as u32, 1, 1), (d as u32, 1, 1), 0, s,

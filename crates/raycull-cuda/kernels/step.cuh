@@ -28,16 +28,40 @@ struct StepDyn {
 #define NKV 2
 #endif
 
-// Arena del nivel en RAM: tesela (bloque absoluto, unidad) = Kᵀ[HD][16] int8 | V[16][HD/2] int4 con signo
-// (dos dimensiones por byte, la par en el nibble bajo) | escK[16] f16 | escV[16] f16.
-// K traspuesta: la CPU puntúa 8 tokens por vector sin sumas horizontales. K en int8 (decide qué se atiende);
-// V en int4 para que el arena del 7B a 1M quepa en la memoria bloqueada que admite el driver (~30 GB).
-#define TILE_BYTES (24 * HD + 64)
+// Arena del nivel en RAM, tesela v3 (estilo TurboQuant): cada vector K/V de una unidad (capa × cabeza KV) se
+// rota y = H·diag(s)·x (Walsh-Hadamard normalizada, signos ±1 deterministas por unidad y dimensión) y cada
+// rotado se cuantiza: K en int8 simétrico (absmax/127) y V en códigos de 3 bits del cuantizador de Lloyd-Max para
+// N(0,1) con escala = RMS del vector. (Medido con claves reales del 7B: K a 3–4 bits da KL de atención de
+// 0,06–0,22 nats por capa, inutilizable; K int8 rotado, 0,0002. V a 3 bits rotado iguala al int4 sin rotar.)
+// La rotación conserva los productos punto: la CPU atiende en el espacio rotado (rota q una vez y des-rota la
+// salida una vez). Tesela (bloque absoluto, unidad) = K[16][HD] int8 | V[16][3·HD/8] (8 códigos por 3 bytes)
+// | escK[16] f16 | escV[16] f16  →  180 B por token y unidad con HD = 128.
+#define QB3 (3 * HD / 8)        // bytes por vector de V
 #define TILE_V (16 * HD)        // inicio de V en la tesela
-#define TILE_SC (24 * HD)       // inicio de las escalas (f16: K en [0,16), V en [16,32))
+#define TILE_SC (16 * HD + 16 * QB3)  // inicio de las escalas (f16: K en [0,16), V en [16,32))
+#define TILE_BYTES (TILE_SC + 64)
 
-// nibble con signo (int4 en complemento a 2)
-__device__ __forceinline__ int s4(unsigned b, int hi) { return hi ? ((int)(b << 24) >> 28) : ((int)(b << 28) >> 28); }
+// Signo ±1 de la dimensión i de la unidad u (el mismo hash en la CPU: tier.rs::tq_sign).
+__device__ __forceinline__ float tq_sign(int u, int i) {
+    return (hash32((unsigned)u * 0x9E3779B1u ^ (unsigned)i * 0x85EBCA77u ^ 0x2545F491u) & 1u) ? -1.f : 1.f;
+}
+// Niveles de Lloyd-Max (8) para N(0,1) y sus umbrales.
+// Niveles ±{0.2451, 0.7560, 1.3440, 2.1520} (códigos 0..7 de menor a mayor) con un cúbico exacto en m = 0..3
+// (sin tablas: un índice variable en un array local iría a memoria local).
+__device__ __forceinline__ float tq_level(unsigned c) {
+    c &= 7u;
+    const float m = (float)(c >= 4u ? c - 4u : 3u - c);
+    const float mag = 0.2451f + m * (0.5109f + (m - 1.f) * (0.03855f + (m - 2.f) * 0.023816667f));
+    return c >= 4u ? mag : -mag;
+}
+__device__ __forceinline__ unsigned tq_code(float z) {
+    return (z > -1.7479f) + (z > -1.0500f) + (z > -0.5005f) + (z > 0.f) + (z > 0.5005f) + (z > 1.0500f) + (z > 1.7479f);
+}
+// Los 8 códigos del grupo `grp` del vector que empieza en p.
+__device__ __forceinline__ unsigned tq_word(const uint8_t* p, int grp) {
+    const uint8_t* b = p + 3 * grp;
+    return (unsigned)b[0] | ((unsigned)b[1] << 8) | ((unsigned)b[2] << 16);
+}
 
 // Región de Dual Chunk Attention de la clave en `pk` para la consulta en `pq` (trozos de L posiciones):
 // 0 = mismo trozo (intra), 1 = trozo anterior (succ), 2 = anteriores (inter).
