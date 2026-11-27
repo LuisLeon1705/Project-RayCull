@@ -8,7 +8,7 @@ Cada decisión remite a una medición de las fases anteriores (`results/`).
 | modelo | geometría (capas · Q/KV · head_dim) | pesos | KV por token (bf16) | estado |
 |---|---|---|---|---|
 | Qwen2.5-0.5B | 24 · 14/2 · 64 | bf16 (0,99 GB) | 12 KB | completo (E2–E5, prefill tensor cores) |
-| Qwen2.5-7B-Instruct-1M | 28 · 28/4 · 128 | int4 g128 propio (3,75 GB en VRAM; embedding 1 GB en RAM) | 57 KB | forward validado; índice en entrenamiento |
+| Qwen2.5-7B-Instruct-1M | 28 · 28/4 · 128 | int4 g128 propio (3,75 GB en VRAM; embedding 1 GB en RAM) | 57 KB | forward validado; índice de 28 capas; aguja a 256K en dos niveles (`results/engine_7b.md`) |
 
 - Los kernels se compilan una vez por geometría de cabeza (`build.rs`: `-DHD -DNQ -DNKV`); el resto sale de
   config.json. Ambos modelos tienen G = 7, que asumen los kernels de atención.
