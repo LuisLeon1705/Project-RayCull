@@ -1,0 +1,76 @@
+== --prefill=sparse --top-blocks=128 --ptop-blocks=128
+131072 tokens · 16 agujas · DCA no · YaRN ×1 · ingesta 73.6 s (1781 tok/s) · RAM 2.46 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 6977914      · RECUPERADA
+  profundidad  23.0 % · esperado 8452319 · cifras 8452319      · RECUPERADA
+  profundidad  29.0 % · esperado 9795465 · cifras 9176459      · fallo
+  profundidad  35.0 % · esperado 6128320 · cifras 6128320      · RECUPERADA
+  profundidad  41.0 % · esperado 8194231 · cifras 8194231      · RECUPERADA
+  profundidad  47.0 % · esperado 3431877 · cifras 3431877      · RECUPERADA
+  profundidad  53.0 % · esperado 9054004 · cifras 9054004      · RECUPERADA
+  profundidad  59.0 % · esperado 9367285 · cifras 9367285      · RECUPERADA
+  profundidad  65.0 % · esperado 9176459 · cifras 9176459      · RECUPERADA
+  profundidad  71.0 % · esperado 9182923 · cifras 9182923      · RECUPERADA
+  profundidad  77.0 % · esperado 6417218 · cifras 5098169      · fallo
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 6484297      · RECUPERADA
+aciertos 14/16 · 63.6 tok/s en preguntas y respuestas · aciertos 88.2 % · fallos a CPU 60/capa · promovidos 60/capa · CPU 51 µs/capa (pedido+LRU 15, atención 29)
+== --prefill=dense --top-blocks=128
+131072 tokens · 16 agujas · DCA no · YaRN ×1 · ingesta 288.2 s (455 tok/s) · RAM 2.46 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 6977914      · RECUPERADA
+  profundidad  23.0 % · esperado 8452319 · cifras 8452319      · RECUPERADA
+  profundidad  29.0 % · esperado 9795465 · cifras 9795465      · RECUPERADA
+  profundidad  35.0 % · esperado 6128320 · cifras 6128320      · RECUPERADA
+  profundidad  41.0 % · esperado 8194231 · cifras 8194231      · RECUPERADA
+  profundidad  47.0 % · esperado 3431877 · cifras 3431877      · RECUPERADA
+  profundidad  53.0 % · esperado 9054004 · cifras 9054004      · RECUPERADA
+  profundidad  59.0 % · esperado 9367285 · cifras 9367285      · RECUPERADA
+  profundidad  65.0 % · esperado 9176459 · cifras 9176459      · RECUPERADA
+  profundidad  71.0 % · esperado 9182923 · cifras 9182923      · RECUPERADA
+  profundidad  77.0 % · esperado 6417218 · cifras 5098169      · fallo
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 6484297      · RECUPERADA
+aciertos 15/16 · 65.0 tok/s en preguntas y respuestas · aciertos 88.1 % · fallos a CPU 61/capa · promovidos 61/capa · CPU 45 µs/capa (pedido+LRU 12, atención 27)
+== --prefill=sparse --top-blocks=512 --ptop-blocks=512
+131072 tokens · 16 agujas · DCA no · YaRN ×1 · ingesta 103.5 s (1267 tok/s) · RAM 2.46 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 6977914      · RECUPERADA
+  profundidad  23.0 % · esperado 8452319 · cifras 8452319      · RECUPERADA
+  profundidad  29.0 % · esperado 9795465 · cifras 9795465      · RECUPERADA
+  profundidad  35.0 % · esperado 6128320 · cifras 6128320      · RECUPERADA
+  profundidad  41.0 % · esperado 8194231 · cifras 8194231      · RECUPERADA
+  profundidad  47.0 % · esperado 3431877 · cifras 3431877      · RECUPERADA
+  profundidad  53.0 % · esperado 9054004 · cifras 9054004      · RECUPERADA
+  profundidad  59.0 % · esperado 9367285 · cifras 9367285      · RECUPERADA
+  profundidad  65.0 % · esperado 9176459 · cifras 9176459      · RECUPERADA
+  profundidad  71.0 % · esperado 9182923 · cifras 9182923      · RECUPERADA
+  profundidad  77.0 % · esperado 6417218 · cifras 6417218      · RECUPERADA
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 6484297      · RECUPERADA
+aciertos 16/16 · 42.1 tok/s en preguntas y respuestas · aciertos 66.9 % · fallos a CPU 678/capa · promovidos 621/capa · CPU 288 µs/capa (pedido+LRU 26, atención 255)
+== --prefill=dense --top-blocks=1024
+131072 tokens · 16 agujas · DCA no · YaRN ×1 · ingesta 287.9 s (455 tok/s) · RAM 2.46 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 6977914      · RECUPERADA
+  profundidad  23.0 % · esperado 8452319 · cifras 8452319      · RECUPERADA
+  profundidad  29.0 % · esperado 9795465 · cifras 9795465      · RECUPERADA
+  profundidad  35.0 % · esperado 6128320 · cifras 6128320      · RECUPERADA
+  profundidad  41.0 % · esperado 8194231 · cifras 8194231      · RECUPERADA
+  profundidad  47.0 % · esperado 3431877 · cifras 3431877      · RECUPERADA
+  profundidad  53.0 % · esperado 9054004 · cifras 9054004      · RECUPERADA
+  profundidad  59.0 % · esperado 9367285 · cifras 9367285      · RECUPERADA
+  profundidad  65.0 % · esperado 9176459 · cifras 9176459      · RECUPERADA
+  profundidad  71.0 % · esperado 9182923 · cifras 9182923      · RECUPERADA
+  profundidad  77.0 % · esperado 6417218 · cifras 6417218      · RECUPERADA
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 6484297      · RECUPERADA
+aciertos 16/16 · 17.3 tok/s en preguntas y respuestas · aciertos 36.8 % · fallos a CPU 2589/capa · promovidos 510/capa · CPU 1525 µs/capa (pedido+LRU 562, atención 956)

@@ -1,0 +1,9 @@
+== DCA forzada (32768/1024) --top-blocks=512
+131072 tokens · 16 agujas · DCA sí · YaRN ×1 · ingesta 81.6 s (1605 tok/s) · RAM 2.46 GiB
+  profundidad  77.0 % · esperado 6417218 · cifras 5098169      · fallo
+aciertos 15/16 · 37.2 tok/s en preguntas y respuestas · aciertos 65.3 % · fallos a CPU 710/capa · promovidos 643/capa · CPU 373 µs/capa (pedido+LRU 67, atención 298)
+== DCA forzada (32768/1024) --top-blocks=128
+131072 tokens · 16 agujas · DCA sí · YaRN ×1 · ingesta 81.7 s (1603 tok/s) · RAM 2.46 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 9367285      · fallo
+  profundidad  77.0 % · esperado 6417218 · cifras 5098169      · fallo
+aciertos 14/16 · 59.6 tok/s en preguntas y respuestas · aciertos 86.4 % · fallos a CPU 70/capa · promovidos 70/capa · CPU 63 µs/capa (pedido+LRU 26, atención 30)

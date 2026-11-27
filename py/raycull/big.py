@@ -144,7 +144,7 @@ class BigQwen2:
         self.v = torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
 
     @torch.no_grad()
-    def forward(self, ids: torch.Tensor, start: int, hook=None, chunk_attn: int = 2048, targets=None):
+    def forward(self, ids: torch.Tensor, start: int, hook=None, chunk_attn: int = 2048, targets=None, logp=False):
         """ids [C] en posiciones [start, start+C). Devuelve logits del último token. `hook(l, q_pre, k_pre, q_rot, K, V)`
         recibe por capa las consultas/claves pre-RoPE del trozo (para destilar el índice)."""
         dev = self.device
@@ -185,6 +185,10 @@ class BigQwen2:
             a = (F.silu(gate.to(torch.bfloat16).float()) * up.to(torch.bfloat16).float()).to(torch.bfloat16)
             x = x + (a @ g["d"].T).float()
             del g
+        if logp:  # log-softmax de todas las filas (CPU, fp32)
+            lm = self._dev(self.lm)
+            return torch.cat([torch.log_softmax((self._rms(x[r0:r0 + 256], self.norm) @ lm.T).float(), -1).cpu()
+                              for r0 in range(0, C, 256)])
         if targets is not None:  # NLL de `targets` (siguiente token de cada posición), por filas para no llenar la VRAM
             lm = self._dev(self.lm)
             out = []
