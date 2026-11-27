@@ -25,14 +25,20 @@ fn main() {
         None
     };
 
-    for k in KERNELS {
+    // (núcleo, nombre, definiciones): model y tokidx se compilan para cada geometría de cabeza
+    let mut jobs: Vec<(&str, String, Vec<&str>)> = KERNELS.iter().map(|k| (*k, k.to_string(), vec![])).collect();
+    for k in ["model", "tokidx"] {
+        jobs.push((k, format!("{k}_d128"), vec!["-DHD=128", "-DNQ=28", "-DNKV=4"]));
+    }
+    for (k, name, defs) in jobs {
         let src = PathBuf::from("kernels").join(format!("{k}.cu"));
         println!("cargo:rerun-if-changed={}", src.display());
-        let dst = out.join(format!("{k}.cubin"));
+        let dst = out.join(format!("{name}.cubin"));
         let mut cmd = Command::new(&nvcc);
         cmd.arg("-cubin")
             .arg(format!("-arch={arch}"))
             .args(["-O3", "-lineinfo", "--use_fast_math", "-std=c++17", "-Ikernels"])
+            .args(&defs)
             .arg("-o")
             .arg(&dst)
             .arg(&src);
@@ -45,7 +51,7 @@ fn main() {
         let o = cmd.output().expect("no se pudo ejecutar nvcc");
         if !o.status.success() {
             panic!(
-                "nvcc falló en {k}.cu:\n{}\n{}",
+                "nvcc falló en {name}:\n{}\n{}",
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             );

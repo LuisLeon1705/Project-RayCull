@@ -4,10 +4,9 @@
 #include "step.cuh"
 #include <cuda_bf16.h>
 
-#define D 64
-#define NQ 14
-#define NKV 2
-#define G 7
+#define D HD
+#define G (NQ / NKV)
+#define PL (D / 32)  // dimensiones por lane en el decode
 typedef __nv_bfloat16 bf16;
 
 // ---------------------------------------------------------------- embedding / normas / activaciones
@@ -83,15 +82,18 @@ extern "C" __global__ void argmax_f32(const float* __restrict__ v, int n, int* _
 __device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos, float v, int isv, int apos0 = 0) {
     float a = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    __shared__ float wm[2];
+    __shared__ float wm[D / 32];
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();
-    const float sc = fmaxf(fmaxf(wm[0], wm[1]), 1e-8f) / 127.f;
+    float am = wm[0];
+#pragma unroll
+    for (int w = 1; w < D / 32; ++w) am = fmaxf(am, wm[w]);
+    const float sc = fmaxf(am, 1e-8f) / 127.f;
     uint8_t* t = arena + ((size_t)((pos - apos0) >> 4) * nu + u) * TILE_BYTES;
     const int tt = pos & 15;
     // K traspuesta [canal][token]; V por filas [token][canal]
-    reinterpret_cast<int8_t*>(t)[isv ? 1024 + tt * D + threadIdx.x : threadIdx.x * 16 + tt] = (int8_t)rintf(v / sc);
-    if (threadIdx.x == 0) reinterpret_cast<float*>(t + 2048)[isv * 16 + tt] = sc;
+    reinterpret_cast<int8_t*>(t)[isv ? TILE_V + tt * D + threadIdx.x : threadIdx.x * 16 + tt] = (int8_t)rintf(v / sc);
+    if (threadIdx.x == 0) reinterpret_cast<float*>(t + TILE_SC)[isv * 16 + tt] = sc;
 }
 
 // ---------------------------------------------------------------- QKV: sesgo + RoPE (+YaRN) + escritura en caché
@@ -124,11 +126,11 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
     __syncthreads();
     // ángulo en fp32 como PyTorch, coseno/seno exactos en doble: con --use_fast_math cosf/sinf son __cosf/__sinf,
     // que pierden precisión con ángulos grandes (posición × inv_freq llega a ~1e5–1e6 rad en contexto largo)
-    const float ang = (float)pos * inv_freq[i & 31];
+    const float ang = (float)pos * inv_freq[i & (D / 2 - 1)];
     double sd, cd;
     sincos((double)ang, &sd, &cd);
     const float c = (float)cd * att, s = (float)sd * att;
-    const float rot = i < 32 ? -sx[i + 32] : sx[i - 32];
+    const float rot = i < D / 2 ? -sx[i + D / 2] : sx[i - D / 2];
     const float y = x * c + rot * s;
     if (h < NQ) {
         q_rot[((size_t)h * C + r) * D + i] = y;
@@ -155,17 +157,18 @@ attn_prefill(const float* __restrict__ q_rot, const bf16* __restrict__ ck, const
 #pragma unroll
     for (int d = 0; d < D; ++d) { q[d] = valid ? q_rot[((size_t)h * C + r) * D + d] * sc : 0.f; acc[d] = 0.f; }
     float m = -1e30f, l = 0.f;
-    __shared__ float sk[64][D + 1], sv[64][D + 1];
+#define TK (64 * 64 / D)  // claves por tesela (cabe en 48 KB de shared)
+    __shared__ float sk[TK][D + 1], sv[TK][D + 1];
     const int last = start + min(C, (int)(blockIdx.x + 1) * 64) - 1;  // posición máxima del CTA
     const bf16* kb = ck + (size_t)g * Nmax * D;
     const bf16* vb = cv + (size_t)g * Nmax * D;
-    for (int t0 = 0; t0 <= last; t0 += 64) {
+    for (int t0 = 0; t0 <= last; t0 += TK) {
         const int tr = t0 + threadIdx.x;
-        if (tr <= last) {
+        if (threadIdx.x < TK && tr <= last) {
             for (int d = 0; d < D; ++d) { sk[threadIdx.x][d] = __bfloat162float(kb[(size_t)tr * D + d]); sv[threadIdx.x][d] = __bfloat162float(vb[(size_t)tr * D + d]); }
         }
         __syncthreads();
-        const int tend = min(64, last - t0 + 1);
+        const int tend = min(TK, last - t0 + 1);
         for (int j = 0; j < tend; ++j) {
             if (t0 + j > pos) break;
             float s = 0.f;
@@ -198,25 +201,35 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
     const int split = blockIdx.x, g = blockIdx.y, splits = gridDim.x;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const float sc = rsqrtf((float)D);
-    float q0[G], q1[G], m[G], l[G], a0[G], a1[G];
+    float qv[G][PL], m[G], l[G], ac[G][PL];
 #pragma unroll
     for (int j = 0; j < G; ++j) {
-        const float* qp = q_rot + (size_t)(g * G + j) * D + 2 * lane;
-        q0[j] = qp[0] * sc; q1[j] = qp[1] * sc;
-        m[j] = -1e30f; l[j] = 0.f; a0[j] = 0.f; a1[j] = 0.f;
+        const float* qp = q_rot + (size_t)(g * G + j) * D + PL * lane;
+#pragma unroll
+        for (int e = 0; e < PL; ++e) { qv[j][e] = qp[e] * sc; ac[j][e] = 0.f; }
+        m[j] = -1e30f; l[j] = 0.f;
     }
     const int t0 = split * tok_per_split, t1 = min(ntok, t0 + tok_per_split);
     const int per_warp = (t1 - t0 + 3) / 4;
     const int w0 = t0 + warp * per_warp, w1 = min(t1, w0 + per_warp);
-    const bf16* kb = ck + (size_t)g * Nmax * D + 2 * lane;
-    const bf16* vb = cv + (size_t)g * Nmax * D + 2 * lane;
+    const bf16* kb = ck + (size_t)g * Nmax * D + PL * lane;
+    const bf16* vb = cv + (size_t)g * Nmax * D + PL * lane;
     for (int i = w0; i < w1; ++i) {
         const int t = row(i);
-        const float2 k = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kb + (size_t)t * D));
-        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(vb + (size_t)t * D));
+        float kx[PL], vx[PL];
+#pragma unroll
+        for (int e = 0; e < PL; e += 2) {
+            const float2 k2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kb + (size_t)t * D + e));
+            const float2 v2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(vb + (size_t)t * D + e));
+            kx[e] = k2.x; kx[e + 1] = k2.y; vx[e] = v2.x; vx[e + 1] = v2.y;
+        }
         float s[G];
 #pragma unroll
-        for (int j = 0; j < G; ++j) s[j] = q0[j] * k.x + q1[j] * k.y;
+        for (int j = 0; j < G; ++j) {
+            s[j] = 0.f;
+#pragma unroll
+            for (int e = 0; e < PL; ++e) s[j] += qv[j][e] * kx[e];
+        }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1)
 #pragma unroll
@@ -226,8 +239,8 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
             const float mn = fmaxf(m[j], s[j]);
             const float cf = __expf(m[j] - mn), p = __expf(s[j] - mn);
             l[j] = l[j] * cf + p;
-            a0[j] = a0[j] * cf + p * v.x;
-            a1[j] = a1[j] * cf + p * v.y;
+#pragma unroll
+            for (int e = 0; e < PL; ++e) ac[j][e] = ac[j][e] * cf + p * vx[e];
             m[j] = mn;
         }
     }
@@ -236,7 +249,9 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
 #pragma unroll
         for (int j = 0; j < G; ++j) { sm[warp][j] = m[j]; sl[warp][j] = l[j]; }
 #pragma unroll
-    for (int j = 0; j < G; ++j) { sa[warp][j][2 * lane] = a0[j]; sa[warp][j][2 * lane + 1] = a1[j]; }
+    for (int j = 0; j < G; ++j)
+#pragma unroll
+        for (int e = 0; e < PL; ++e) sa[warp][j][PL * lane + e] = ac[j][e];
     __syncthreads();
     for (int idx = threadIdx.x; idx < G * D; idx += blockDim.x) {
         const int j = idx / D, d = idx % D;
@@ -440,15 +455,15 @@ tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, i
     const int g = ent.x, b = ent.y, s = ent.z, old = ent.w;
     const uint4* tile = reinterpret_cast<const uint4*>(arena + ((size_t)(sinkb + b) * nu + u0 + g) * TILE_BYTES);
     __shared__ uint4 st[TILE_BYTES / 16];
-    if (threadIdx.x < TILE_BYTES / 16) st[threadIdx.x] = tile[threadIdx.x];
+    for (int i = threadIdx.x; i < TILE_BYTES / 16; i += blockDim.x) st[i] = tile[i];
     __syncthreads();
     const int8_t* q = reinterpret_cast<const int8_t*>(st);
-    const float* sc = reinterpret_cast<const float*>(q + 2048);
-    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+    const float* sc = reinterpret_cast<const float*>(q + TILE_SC);
+    for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
         const int tt = i / D, c = i % D;
         const size_t row = ((size_t)g * ld + hot0 + s * 16 + tt) * D + c;
         tk[row] = __float2bfloat16((float)q[c * 16 + tt] * sc[tt]);
-        tv[row] = __float2bfloat16((float)q[1024 + i] * sc[16 + tt]);
+        tv[row] = __float2bfloat16((float)q[TILE_V + i] * sc[16 + tt]);
     }
     if (threadIdx.x == 0) {
         if (old >= 0) blk2slot[(size_t)g * nbmax + old] = -1;
@@ -457,10 +472,10 @@ tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, i
 }
 
 // Pasa la caché completa de una capa (tras el prefill) a dos niveles: todas las posiciones < n al arena int8
-// y las residentes (sumidero + últimas `ring`) al anillo. grid (n, 4: K0 K1 V0 V1), block 64.
+// y las residentes (sumidero + últimas `ring`) al anillo. grid (n, 2·NKV: K0..K(NKV-1) V0..), block D.
 extern "C" __global__ void tier_migrate(const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax, int n, bf16* __restrict__ tk,
                                         bf16* __restrict__ tv, int ld, int sink, int ring, uint8_t* __restrict__ arena, int nu, int u0) {
-    const int p = blockIdx.x, hv = blockIdx.y & 1, isv = blockIdx.y >> 1, i = threadIdx.x;
+    const int p = blockIdx.x, hv = blockIdx.y % NKV, isv = blockIdx.y / NKV, i = threadIdx.x;
     const bf16* src = (isv ? cv : ck) + ((size_t)hv * Nmax + p) * D;
     const bf16 x = src[i];
     arena_put(arena, nu, u0 + hv, p, __bfloat162float(x), isv);
@@ -481,7 +496,8 @@ __device__ __forceinline__ unsigned pack_bf16(float lo, float hi) {
 }
 
 #define PF_ROWS 64   // filas de consulta por CTA (4 warps × 16)
-#define PF_STR 72    // stride en bf16 de las filas en shared (sin conflictos de banco)
+#define PF_STR (D + 8)  // stride en bf16 de las filas de K en shared (sin conflictos de banco)
+#define PF_VSTR 72      // stride de las filas de Vᵀ ([dim][64 tokens + 8])
 
 // Atención causal de un trozo de prefill [start, start+C) sobre una lista virtual de bloques de 16 tokens:
 //   sumidero [0, sink) · lejanos [sink, F) (todos, o los `kt` elegidos por tesela en `sel`) · locales [max(F,sink), fila].
@@ -507,16 +523,16 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
     const bf16* vb = cv + (size_t)g * ld * D;
 
     // Q de las 16 filas del warp en fragmentos A (bf16), escalada por log2(e)/sqrt(D)
-    const float qs = 1.4426950408889634f * 0.125f;
+    const float qs = 1.4426950408889634f * rsqrtf((float)D);
     const int rA = r0 + warp * 16 + gid, rB = rA + 8;
     const int posA = start + rA, posB = start + rB;
-    unsigned qa[4][4];
+    unsigned qa[D / 16][4];
     {
         const float* qA = q_rot + ((size_t)h * C + min(rA, C - 1)) * D;
         const float* qB = q_rot + ((size_t)h * C + min(rB, C - 1)) * D;
         const float mA = rA < C ? qs : 0.f, mB = rB < C ? qs : 0.f;
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
+        for (int kk = 0; kk < D / 16; ++kk) {
             const int c0 = kk * 16 + tig * 2;
             qa[kk][0] = pack_bf16(qA[c0] * mA, qA[c0 + 1] * mA);
             qa[kk][1] = pack_bf16(qB[c0] * mB, qB[c0 + 1] * mB);
@@ -524,17 +540,17 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
             qa[kk][3] = pack_bf16(qB[c0 + 8] * mB, qB[c0 + 9] * mB);
         }
     }
-    float o[8][4];
+    float o[D / 8][4];
 #pragma unroll
-    for (int n = 0; n < 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    for (int n = 0; n < D / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
 
     __shared__ __align__(16) bf16 sK[64][PF_STR];
-    __shared__ __align__(16) bf16 sV[64][PF_STR];  // traspuesta: [dim][token]
+    __shared__ __align__(16) bf16 sV[D][PF_VSTR];  // traspuesta: [dim][token]
     __shared__ int spos[64];
     
 
-    const int ltok = threadIdx.x >> 1, half = threadIdx.x & 1;  // carga: un token, 32 dims por hilo
+    const int ltok = threadIdx.x >> 1, half = threadIdx.x & 1;  // carga: un token, D/2 dims por hilo
     for (int ib = 0; ib < nblk; ib += 4) {
         {
             const int vbk = ib + (ltok >> 4), ti = ltok & 15;
@@ -553,29 +569,29 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
                 if (pos > last) { kind = 0; pos = 0x7fffffff; }
                 slot = ring ? ring_slot(pos, sink, ring) : pos;
             }
-            const int d0 = half * 32;
+            const int d0 = half * (D / 2);
             if (kind == 1) {
                 const uint4* ks = reinterpret_cast<const uint4*>(kb + (size_t)slot * D + d0);
                 uint4* kd = reinterpret_cast<uint4*>(&sK[ltok][d0]);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) kd[j] = ks[j];
+                for (int j = 0; j < D / 16; ++j) kd[j] = ks[j];
                 const bf16* vs = vb + (size_t)slot * D + d0;
 #pragma unroll
-                for (int j = 0; j < 32; ++j) sV[d0 + j][ltok] = vs[j];
+                for (int j = 0; j < D / 2; ++j) sV[d0 + j][ltok] = vs[j];
             } else if (kind == 2) {
                 const uint8_t* tl = stg + ((size_t)fb * NKV + g) * TILE_BYTES;
-                const float* tsc = reinterpret_cast<const float*>(tl + 2048);
+                const float* tsc = reinterpret_cast<const float*>(tl + TILE_SC);
                 const float kscale = tsc[ti], vscale = tsc[16 + ti];
                 const int8_t* kt8 = reinterpret_cast<const int8_t*>(tl);
-                const int8_t* vt8 = kt8 + 1024 + ti * D + d0;
+                const int8_t* vt8 = kt8 + TILE_V + ti * D + d0;
 #pragma unroll
-                for (int j = 0; j < 32; ++j) {
+                for (int j = 0; j < D / 2; ++j) {
                     sK[ltok][d0 + j] = __float2bfloat16((float)kt8[(d0 + j) * 16 + ti] * kscale);
                     sV[d0 + j][ltok] = __float2bfloat16((float)vt8[j] * vscale);
                 }
             } else {
 #pragma unroll
-                for (int j = 0; j < 32; ++j) { sK[ltok][d0 + j] = __float2bfloat16(0.f); sV[d0 + j][ltok] = __float2bfloat16(0.f); }
+                for (int j = 0; j < D / 2; ++j) { sK[ltok][d0 + j] = __float2bfloat16(0.f); sV[d0 + j][ltok] = __float2bfloat16(0.f); }
             }
             if (half == 0) spos[ltok] = pos;
         }
@@ -586,7 +602,7 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
         for (int j = 0; j < 8; ++j) {
             s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
 #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            for (int kk = 0; kk < D / 16; ++kk) {
                 const unsigned b0 = *reinterpret_cast<const unsigned*>(&sK[8 * j + gid][kk * 16 + tig * 2]);
                 const unsigned b1 = *reinterpret_cast<const unsigned*>(&sK[8 * j + gid][kk * 16 + tig * 2 + 8]);
                 mma16816(s[j], qa[kk], b0, b1);
@@ -623,7 +639,7 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
         lA = lA * cA + sA;
         lB = lB * cB + sB;
 #pragma unroll
-        for (int n = 0; n < 8; ++n) { o[n][0] *= cA; o[n][1] *= cA; o[n][2] *= cB; o[n][3] *= cB; }
+        for (int n = 0; n < D / 8; ++n) { o[n][0] *= cA; o[n][1] *= cA; o[n][2] *= cB; o[n][3] *= cB; }
         // O += P·V
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
@@ -633,7 +649,7 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
             pa[2] = pack_bf16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
             pa[3] = pack_bf16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
+            for (int n = 0; n < D / 8; ++n) {
                 const unsigned b0 = *reinterpret_cast<const unsigned*>(&sV[8 * n + gid][kk * 16 + tig * 2]);
                 const unsigned b1 = *reinterpret_cast<const unsigned*>(&sV[8 * n + gid][kk * 16 + tig * 2 + 8]);
                 mma16816(o[n], pa, b0, b1);
@@ -647,9 +663,64 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
     lB += __shfl_xor_sync(0xffffffffu, lB, 2);
     const float iA = lA > 0.f ? 1.f / lA : 0.f, iB = lB > 0.f ? 1.f / lB : 0.f;
 #pragma unroll
-    for (int n = 0; n < 8; ++n) {
+    for (int n = 0; n < D / 8; ++n) {
         const int d = 8 * n + tig * 2;
         if (rA < C) *reinterpret_cast<__nv_bfloat162*>(out + (size_t)rA * NQ * D + h * D + d) = __floats2bfloat162_rn(o[n][0] * iA, o[n][1] * iA);
         if (rB < C) *reinterpret_cast<__nv_bfloat162*>(out + (size_t)rB * NQ * D + h * D + d) = __floats2bfloat162_rn(o[n][2] * iB, o[n][3] * iB);
+    }
+}
+
+// =====================================================================================================
+// Pesos int4 por grupos de 128 a lo largo de k (asimétricos: w = q·s + m, q ∈ [0, 15])
+// q [n][k/8] u32 (el nibble j de la palabra w es la columna 8w + j), s y m [n][k/128] f16.
+// =====================================================================================================
+
+// GEMV de una fila (decode): y[r] = beta·y[r] + Σ_k w[r][k]·x[k], x bf16 [k]. Un warp por fila (palabras
+// consecutivas por lane: lectura coalescente de 128 B). grid ceil(n/8), block 256.
+extern "C" __global__ void __launch_bounds__(256)
+gemv_q4(const unsigned* __restrict__ q, const __half* __restrict__ s, const __half* __restrict__ m, const bf16* __restrict__ x,
+        float* __restrict__ y, int n, int k, float beta) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= n) return;
+    const int k8 = k >> 3, kg = k >> 7;
+    const unsigned* qr = q + (size_t)r * k8;
+    const __half* sr = s + (size_t)r * kg;
+    const __half* mr = m + (size_t)r * kg;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    float acc = 0.f;
+    for (int w = lane; w < k8; w += 32) {
+        const unsigned word = __ldg(qr + w);
+        const uint4 xr = __ldg(xv + w);
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xr);
+        float dot = 0.f, sx = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(xp[j]);
+            dot += (float)((word >> (8 * j)) & 15u) * f.x + (float)((word >> (8 * j + 4)) & 15u) * f.y;
+            sx += f.x + f.y;
+        }
+        const int g = w >> 4;
+        acc += __half2float(sr[g]) * dot + __half2float(mr[g]) * sx;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[r] = beta == 0.f ? acc : acc + beta * y[r];
+}
+
+// Descuantiza a bf16 fila mayor [n][k] (para las GEMM de cuBLAS del prefill). Una palabra (8 pesos) por hilo.
+extern "C" __global__ void dequant_q4(const unsigned* __restrict__ q, const __half* __restrict__ s, const __half* __restrict__ m,
+                                      bf16* __restrict__ out, int n, int k) {
+    const int k8 = k >> 3, kg = k >> 7;
+    const size_t words = (size_t)n * k8;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < words; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i / k8;
+        const int w = (int)(i - r * k8);
+        const unsigned word = q[i];
+        const float sc = __half2float(s[r * kg + (w >> 4)]), mn = __half2float(m[r * kg + (w >> 4)]);
+        __nv_bfloat162 o[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            o[j] = __floats2bfloat162_rn((float)((word >> (8 * j)) & 15u) * sc + mn, (float)((word >> (8 * j + 4)) & 15u) * sc + mn);
+        *reinterpret_cast<uint4*>(out + i * 8) = *reinterpret_cast<const uint4*>(o);
     }
 }

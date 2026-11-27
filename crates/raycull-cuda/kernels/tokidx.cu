@@ -567,9 +567,9 @@ topk_gather_multi(const float* __restrict__ sc, int NB, int K, TopkState* __rest
 // =====================================================================================================
 #define HID 256
 #define DIDX 16
-#define HD 64
-#define NKVH 2
-#define GQ 7
+#define NKVH NKV
+#define GQ (NQ / NKV)
+#define QB (16 * 64 / HD)  // filas por CTA en tok_query_batch (cabe en 48 KB de shared)
 
 __device__ __forceinline__ float gelu_erf(float a) { return 0.5f * a * (1.f + erff(a * 0.70710678118f)); }
 
@@ -786,40 +786,41 @@ tok_mlp2(const float* __restrict__ hid, const float* __restrict__ w2, long long 
 }
 
 // ----------------------------------------------------------------------------- prefill disperso
-// ψ de C consultas (16 por CTA): z[g][r][16] = ψ_g(q_pre del grupo g en la fila r). qpre [C][NQ][64].
-// grid (ceil(C/16), NKV), block 256.
+// ψ de C consultas (QB por CTA): z[g][r][16] = ψ_g(q_pre del grupo g en la fila r). qpre [C][NQ][64].
+// grid (ceil(C/QB), NKV), block 256.
 extern "C" __global__ void __launch_bounds__(256)
 tok_query_batch(const float* __restrict__ qpre, int C, const float* __restrict__ w1, long long w1_g, const float* __restrict__ b1,
                 const float* __restrict__ w2, long long w2_g, const float* __restrict__ b2, const float* __restrict__ mu,
                 const float* __restrict__ sd, long long mu_g, float* __restrict__ z) {
-    const int g = blockIdx.y, r0 = blockIdx.x * 16, nt = min(16, C - r0);
+    const int g = blockIdx.y, r0 = blockIdx.x * QB, nt = min(QB, C - r0);
     const float* W1 = w1 + g * w1_g;
     const float* W2 = w2 + g * w2_g;
     const float* MU = mu + g * mu_g;
     const float* SD = sd + g * mu_g;
     const int IN = GQ * HD;
-    __shared__ float xs[16][GQ * HD];
-    __shared__ float hs[16][HID];
-    for (int idx = threadIdx.x; idx < 16 * IN; idx += blockDim.x) {
+    __shared__ float xs[QB][GQ * HD];
+    __shared__ float hs[QB][HID];
+    for (int idx = threadIdx.x; idx < QB * IN; idx += blockDim.x) {
         const int t = idx / IN, i = idx % IN;
         xs[t][i] = t < nt ? (qpre[((size_t)(r0 + t) * (NKVH * GQ) + g * GQ) * HD + i] - MU[i]) / SD[i] : 0.f;
     }
     __syncthreads();
     {
         const int j = threadIdx.x;
-        float acc[16];
+        float acc[QB];
 #pragma unroll
-        for (int t = 0; t < 16; ++t) acc[t] = b1[g * HID + j];
+        for (int t = 0; t < QB; ++t) acc[t] = b1[g * HID + j];
         for (int i = 0; i < IN; ++i) {
             const float w = W1[(size_t)i * HID + j];
 #pragma unroll
-            for (int t = 0; t < 16; ++t) acc[t] += xs[t][i] * w;
+            for (int t = 0; t < QB; ++t) acc[t] += xs[t][i] * w;
         }
 #pragma unroll
-        for (int t = 0; t < 16; ++t) hs[t][j] = gelu_erf(acc[t]);
+        for (int t = 0; t < QB; ++t) hs[t][j] = gelu_erf(acc[t]);
     }
     __syncthreads();
     const int t = threadIdx.x / DIDX, d = threadIdx.x % DIDX;
+    if (t >= QB) return;
     float c = b2[g * DIDX + d];
     for (int j = 0; j < HID; ++j) c += hs[t][j] * W2[j * DIDX + d];
     if (t < nt) z[((size_t)g * C + r0 + t) * DIDX + d] = c;

@@ -1,0 +1,15 @@
+== 7B 65536 sparse
+65536 tokens (aguja en 93 %) · YaRN ×1 · prefill Sparse 33.9 s (1932 tok/s, lejano atendido 5.0 %) · VRAM 6.60 GiB (máx. en ingesta 6.52) · RAM 1.81 GiB
+decode 64.3 tok/s · aciertos 87.5 % · fallos a CPU 101/capa · promovidos 101/capa · CPU 46 µs/capa (pedido+LRU 12, atención 31)
+respuesta esperada 3829594 · cifras generadas "3829594" · RECUPERADA
+tokens: [220, 18, 23, 17, 24, 20, 24, 19, 13, 151645, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151645, 151644, 151644]
+== 7B 131072 sparse
+131072 tokens (aguja en 93 %) · YaRN ×1 · prefill Sparse 74.7 s (1755 tok/s, lejano atendido 5.0 %) · VRAM 6.52 GiB (máx. en ingesta 6.83) · RAM 3.61 GiB
+decode 38.9 tok/s · aciertos 81.2 % · fallos a CPU 306/capa · promovidos 275/capa · CPU 154 µs/capa (pedido+LRU 36, atención 116)
+respuesta esperada 3829594 · cifras generadas "3829594" · RECUPERADA
+tokens: [220, 18, 23, 17, 24, 20, 24, 19, 13, 151645, 151644, 151478, 30543, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644, 151644]
+== 7B 262144 sparse
+262144 tokens (aguja en 82 %) · YaRN ×1 · prefill Sparse 190.6 s (1375 tok/s, lejano atendido 5.0 %) · VRAM 6.76 GiB (máx. en ingesta 6.95) · RAM 7.22 GiB
+decode 20.6 tok/s · aciertos 36.2 % · fallos a CPU 2082/capa · promovidos 717/capa · CPU 865 µs/capa (pedido+LRU 252, atención 610)
+respuesta esperada 9524198 · cifras generadas "9524198" · RECUPERADA
+tokens: [220, 24, 20, 17, 19, 16, 24, 23, 382, 14582, 25, 3555, 1521, 279, 2632, 3743, 1477, 304, 279, 2409, 13638, 5267, 16141, 25]

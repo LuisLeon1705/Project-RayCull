@@ -2,8 +2,10 @@
 /target/
 target/
 
-# pesos y artefactos grandes (los índices entrenados se regeneran con py/phase1.py train-tok / export-tok)
+# pesos y artefactos grandes (los índices entrenados se regeneran con py/phase1.py o py/bigindex.py;
+# los modelos cuantizados, con py/quantize_q4.py)
 /models/*.safetensors
+/models/*/
 
 # resultados en bruto (los resúmenes .md y las referencias .json sí se versionan)
 /results/*.csv

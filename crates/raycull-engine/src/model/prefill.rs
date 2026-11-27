@@ -10,7 +10,7 @@
 //! Con dos niveles, lo lejano solo existe en el arena: por capa se copia a un búfer de VRAM con una copia 2D
 //! asíncrona en un stream propio, con doble búfer para solaparla con la capa anterior.
 use super::*;
-use crate::tier::{RING, TILE};
+use crate::tier::{tile_bytes, RING};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrefillMode {
@@ -35,6 +35,7 @@ impl PrefillMode {
 
 pub(super) struct PrefillBufs {
     stg: Vec<DevBuf>, // 2 × [nb][NKV][TILE] (solo con dos niveles)
+    stg_blocks: usize,
     tiles: Option<DevBuf>, // teselas int8 del trozo [cmax/16][NKV][TILE], se copian al arena por capa
     zb: DevBuf,       // [NKV][cmax][16]
     tsc: DevBuf,      // [NKV][tiles][nbmax]
@@ -57,28 +58,33 @@ pub struct PrefillStats {
 }
 
 impl Qwen2 {
-    fn ensure_prefill_bufs(&mut self, gpu: &Gpu, pkeep: f64) -> Result<()> {
+    fn ensure_prefill_bufs(&mut self, gpu: &Gpu, pkeep: f64, n: usize) -> Result<()> {
         let nbmax = self.nmax / 16;
+        // bloques lejanos que puede necesitar un prompt de n tokens (búferes de copia del arena)
+        let nb_need = n.saturating_sub(self.ecfg.sink).div_ceil(16).max(1);
         let ktmax = ((nbmax as f64 * pkeep).ceil() as usize + 2).min(nbmax.max(1));
         let tiles = self.cmax.div_ceil(64);
+        let (nkv, tile) = (self.dims.nkv, tile_bytes(self.dims.d));
         if let Some(pf) = &self.pf {
-            if pf.ktmax >= ktmax && pf.stg.is_empty() == self.tier.is_none() {
+            if pf.ktmax >= ktmax && pf.stg.is_empty() == self.tier.is_none() && pf.stg_blocks >= nb_need {
                 return Ok(());
             }
         }
         let stg = if self.tier.is_some() {
-            vec![gpu.alloc(nbmax * 2 * TILE)?, gpu.alloc(nbmax * 2 * TILE)?]
+            vec![gpu.alloc(nb_need * nkv * tile)?, gpu.alloc(nb_need * nkv * tile)?]
         } else {
             Vec::new()
         };
-        let tbuf = if self.tier.is_some() { Some(gpu.alloc(self.cmax.div_ceil(16) * 2 * TILE)?) } else { None };
+        let tbuf = if self.tier.is_some() { Some(gpu.alloc(self.cmax.div_ceil(16) * nkv * tile)?) } else { None };
+        self.pf = None; // libera los anteriores antes de reservar
         self.pf = Some(PrefillBufs {
+            stg_blocks: if self.tier.is_some() { nb_need } else { 0 },
             stg,
             tiles: tbuf,
-            zb: gpu.alloc(2 * self.cmax * 16 * 4)?,
-            tsc: gpu.alloc(2 * tiles * nbmax * 4)?,
-            tsel: gpu.alloc(2 * tiles * ktmax * 4)?,
-            tthr: gpu.alloc(2 * tiles * 4)?,
+            zb: gpu.alloc(nkv * self.cmax * 16 * 4)?,
+            tsc: gpu.alloc(nkv * tiles * nbmax * 4)?,
+            tsel: gpu.alloc(nkv * tiles * ktmax * 4)?,
+            tthr: gpu.alloc(nkv * tiles * 4)?,
             ktmax,
             copy: Stream::new()?,
             ev_copied: [Event::new(false)?, Event::new(false)?],
@@ -105,7 +111,8 @@ impl Qwen2 {
         if self.tier.is_none() && self.cache_k.is_none() {
             return Err("sin caché completa ni dos niveles".into());
         }
-        self.ensure_prefill_bufs(gpu, pkeep)?;
+        self.check_index()?;
+        self.ensure_prefill_bufs(gpu, pkeep, ids.len())?;
         self.graph = None;
         let mut next = 0;
         let mut kept = (0f64, 0usize);
@@ -122,15 +129,18 @@ impl Qwen2 {
         pf.copy.wait(&pf.ev_free[buf])?;
         let sinkb = self.ecfg.sink / 16;
         unsafe {
-            let src = t.arena.ptr.add((sinkb * t.nu + ti * 2) * TILE);
-            memcpy2d_htod_async(pf.stg[buf].ptr, 2 * TILE, src, t.nu * TILE, 2 * TILE, nb_far, &pf.copy)?;
+            let (nkv, tile) = (t.nkv, t.tile);
+            let src = t.arena.ptr.add((sinkb * t.nu + ti * nkv) * tile);
+            memcpy2d_htod_async(pf.stg[buf].ptr, nkv * tile, src, t.nu * tile, nkv * tile, nb_far, &pf.copy)?;
         }
         pf.ev_copied[buf].record(&pf.copy)
     }
 
     fn prefill_chunk(&mut self, ids: &[u32], start: usize, sparse: bool, pkeep: f64, kept: &mut (f64, usize)) -> Result<u32> {
         let c = ids.len();
-        let (h, nq, i_sz, v) = (self.cfg.hidden_size, self.cfg.num_attention_heads, self.cfg.intermediate_size, self.cfg.vocab_size);
+        let dm = self.dims;
+        let (h, nq, nkv, d, i_sz, v) = (dm.h, dm.nq, dm.nkv, dm.d, dm.i, dm.v);
+        let tile = tile_bytes(d);
         let (h_i, i_i, c_i, start_i) = (h as i32, i_sz as i32, c as i32, start as i32);
         let eps = self.cfg.rms_norm_eps as f32;
         let e = self.ecfg.clone();
@@ -151,15 +161,15 @@ impl Qwen2 {
             self.issue_stage_copy(0, 0, nb_far)?;
         }
         unsafe {
-            launch(&self.k.embed, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr, self.x.ptr, h_i])?;
+            launch(&self.k.embed, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr(), self.x.ptr, h_i])?;
         }
-        let nl = self.cfg.num_hidden_layers;
+        let nl = dm.nl;
         for l in 0..nl {
             let lw = &self.layers[l];
             unsafe {
                 launch(&self.k.rms, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln1.ptr, self.xn.ptr, h_i, eps])?;
             }
-            self.blas.gemm_bf16(self.xn.ptr, lw.wqkv.ptr, self.qkv.ptr, c, (nq + 4) * 64, h, 0.0)?;
+            self.linear(&lw.wqkv, self.xn.ptr, self.qkv.ptr, c, 0.0)?;
             let li = self.index.as_ref().and_then(|ix| ix.layers.iter().position(|&x| x == l));
             let memory = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
             let ti = self.tier_layer[l];
@@ -167,7 +177,7 @@ impl Qwen2 {
             let (ck, cv, ld, ring, arena, nu, u0) = match (ti, &self.tier) {
                 (Some(ti), Some(t)) => {
                     let (ck, cv) = t.kv_ptrs(ti);
-                    (ck, cv, t.ld, RING as i32, pf.tiles.as_ref().unwrap().ptr, 2i32, 0i32)
+                    (ck, cv, t.ld, RING as i32, pf.tiles.as_ref().unwrap().ptr, nkv as i32, 0i32)
                 }
                 _ => {
                     let (ck, cv) = self.layer_cache(l);
@@ -181,30 +191,30 @@ impl Qwen2 {
                 _ => (null, null),
             };
             unsafe {
-                launch(&self.k.qkv, (c as u32, (nq + 4) as u32, 1), (64, 1, 1), 0, s,
+                launch(&self.k.qkv, (c as u32, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            null, ring, sink_i, arena, nu, u0, start_i])?;
             }
             if let (Some(ti), Some(t)) = (ti, &self.tier) {
                 let blocks = c.div_ceil(16);
                 unsafe {
-                    let dst = t.arena.ptr.add(((start / 16) * t.nu + ti * 2) * TILE);
-                    memcpy2d_dtoh_async(dst, t.nu * TILE, arena, 2 * TILE, 2 * TILE, blocks, s)?;
+                    let dst = t.arena.ptr.add(((start / 16) * t.nu + ti * nkv) * tile);
+                    memcpy2d_dtoh_async(dst, t.nu * tile, arena, nkv * tile, nkv * tile, blocks, s)?;
                 }
             }
             if let (Some(ix), Some(li)) = (&self.index, li) {
-                let carry = ix.carry.at(li * 2 * 64 * 4);
-                for g in 0..2usize {
-                    let u = li * 2 + g;
+                let carry = ix.carry.at(li * nkv * d * 4);
+                for g in 0..nkv {
+                    let u = li * nkv + g;
                     let (gi, codes, scales) = (g as i32, ix.codes.at(u * self.nmax * 8), ix.scales.at(u * self.nmax * 2));
                     unsafe {
                         launch(&ix.f_codes, (c.div_ceil(16) as u32, 1, 1), (256, 1, 1), 0, s,
-                            kargs![ix.kpre.ptr, carry, c_i, gi, start_i, ix.wp("phi_w1", u, 128 * 256), ix.wp("phi_b1", u, 256),
-                                   ix.wp("phi_w2", u, 256 * 16), ix.wp("phi_b2", u, 16), ix.wp("k_mu", u, 128), ix.wp("k_sd", u, 128),
+                            kargs![ix.kpre.ptr, carry, c_i, gi, start_i, ix.wp("phi_w1", u, dm.dphi() * 256), ix.wp("phi_b1", u, 256),
+                                   ix.wp("phi_w2", u, 256 * 16), ix.wp("phi_b2", u, 16), ix.wp("k_mu", u, dm.dphi()), ix.wp("k_sd", u, dm.dphi()),
                                    codes, scales, null])?;
                     }
                 }
-                dtod_async(carry, ix.kpre.at((c - 1) * 2 * 64 * 4), 2 * 64 * 4, s)?;
+                dtod_async(carry, ix.kpre.at((c - 1) * nkv * d * 4), nkv * d * 4, s)?;
             }
             // copia del lejano de la capa siguiente mientras se calcula esta
             if stage && l + 1 < nl {
@@ -214,22 +224,24 @@ impl Qwen2 {
             let (mut sel_p, mut kt) = (null, 0usize);
             if sel_layer {
                 let ix = self.index.as_ref().unwrap();
-                let u0i = li.unwrap() * 2;
+                let u0i = li.unwrap() * nkv;
                 kt = ((nb_far as f64 * pkeep).round() as usize).clamp(1, nb_far.min(pf.ktmax));
                 kept.0 += kt as f64 / nb_far as f64;
                 kept.1 += 1;
-                let (g448, gw1q, gw2) = (448i64, (448 * 256) as i64, (256 * 16) as i64);
+                let dpsi = dm.dpsi();
+                let (gpsi, gw1q, gw2) = (dpsi as i64, (dpsi * 256) as i64, (256 * 16) as i64);
+                let qb = 16 * 64 / d; // filas por CTA de tok_query_batch
                 let (nb_i, kt_i, ldn) = (nb_far as i32, kt as i32, self.nmax as i64);
                 unsafe {
-                    launch(&ix.f_qbatch, (c.div_ceil(16) as u32, 2, 1), (256, 1, 1), 0, s,
-                        kargs![ix.qpre.ptr, c_i, ix.wp("psi_w1", u0i, 448 * 256), gw1q, ix.wp("psi_b1", u0i, 256),
-                               ix.wp("psi_w2", u0i, 256 * 16), gw2, ix.wp("psi_b2", u0i, 16), ix.wp("q_mu", u0i, 448), ix.wp("q_sd", u0i, 448),
-                               g448, pf.zb.ptr])?;
+                    launch(&ix.f_qbatch, (c.div_ceil(qb) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
+                        kargs![ix.qpre.ptr, c_i, ix.wp("psi_w1", u0i, dpsi * 256), gw1q, ix.wp("psi_b1", u0i, 256),
+                               ix.wp("psi_w2", u0i, 256 * 16), gw2, ix.wp("psi_b2", u0i, 16), ix.wp("q_mu", u0i, dpsi), ix.wp("q_sd", u0i, dpsi),
+                               gpsi, pf.zb.ptr])?;
                     let codes0 = ix.codes.at((u0i * self.nmax + e.sink) * 8);
                     let scales0 = ix.scales.at((u0i * self.nmax + e.sink) * 2);
-                    launch(&ix.f_tscore, (nb_far.div_ceil(128) as u32, 2, 1), (128, 1, 1), 0, s,
+                    launch(&ix.f_tscore, (nb_far.div_ceil(128) as u32, nkv as u32, 1), (128, 1, 1), 0, s,
                         kargs![codes0, scales0, ldn, pf.zb.ptr, c_i, nb_i, pf.tsc.ptr])?;
-                    launch(&ix.f_toprows, ((2 * ntiles) as u32, 1, 1), (1024, 1, 1), 0, s,
+                    launch(&ix.f_toprows, ((nkv * ntiles) as u32, 1, 1), (1024, 1, 1), 0, s,
                         kargs![pf.tsc.ptr, nb_i, kt_i, pf.tsel.ptr, pf.tthr.ptr, kt_i])?;
                 }
                 sel_p = pf.tsel.ptr;
@@ -255,15 +267,15 @@ impl Qwen2 {
             if stage {
                 pf.ev_free[l % 2].record(s)?;
             }
-            self.blas.gemm_bf16(self.attn_o.ptr, lw.wo.ptr, self.x.ptr, c, h, nq * 64, 1.0)?;
+            self.linear(&lw.wo, self.attn_o.ptr, self.x.ptr, c, 1.0)?;
             unsafe {
                 launch(&self.k.rms, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln2.ptr, self.xn.ptr, h_i, eps])?;
             }
-            self.blas.gemm_bf16(self.xn.ptr, lw.wgu.ptr, self.gu.ptr, c, 2 * i_sz, h, 0.0)?;
+            self.linear(&lw.wgu, self.xn.ptr, self.gu.ptr, c, 0.0)?;
             unsafe {
                 launch(&self.k.silu, (((c * i_sz).div_ceil(256)).min(4096) as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.gu.ptr, self.act.ptr, i_i, c_i])?;
             }
-            self.blas.gemm_bf16(self.act.ptr, lw.wd.ptr, self.x.ptr, c, h, i_sz, 1.0)?;
+            self.linear(&lw.wd, self.act.ptr, self.x.ptr, c, 1.0)?;
         }
         pf.ev_chunk.record(s)?;
         let last = self.x.at((c - 1) * h * 4);
@@ -271,7 +283,7 @@ impl Qwen2 {
         unsafe {
             launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![last, self.norm.ptr, self.xn.ptr, h_i, eps])?;
         }
-        self.blas.gemm_bf16(self.xn.ptr, self.embed.ptr, self.logits.ptr, 1, v, h, 0.0)?;
+        self.lm_head()?;
         unsafe {
             launch(&self.k.argmax, (1, 1, 1), (1024, 1, 1), 0, s, kargs![self.logits.ptr, v_i, self.amax.ptr])?;
         }

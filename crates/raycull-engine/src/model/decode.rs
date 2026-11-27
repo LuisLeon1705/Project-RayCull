@@ -18,7 +18,8 @@ impl Qwen2 {
     fn enqueue_step(&self) -> Result<()> {
         let s = &self.stream;
         let e = &self.ecfg;
-        let (h, nq, i_sz, v) = (self.cfg.hidden_size, self.cfg.num_attention_heads, self.cfg.intermediate_size, self.cfg.vocab_size);
+        let dm = self.dims;
+        let (h, nq, nkv, d, i_sz, v) = (dm.h, dm.nq, dm.nkv, dm.d, dm.i, dm.v);
         let (h_i, i_i, v_i) = (h as i32, i_sz as i32, v as i32);
         let eps = self.cfg.rms_norm_eps as f32;
         let dynp = self.dynb.ptr;
@@ -31,21 +32,21 @@ impl Qwen2 {
         let sp_i = splits as i32;
         unsafe {
             launch(&self.k.setup, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.io_in.dptr, w_i, s_i, sink_i, keep, kmax_i, dynp, self.ids.ptr])?;
-            launch(&self.k.embed, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr, self.x.ptr, h_i])?;
+            launch(&self.k.embed, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.ids.ptr, self.embed.ptr(), self.x.ptr, h_i])?;
         }
-        for l in 0..self.cfg.num_hidden_layers {
+        for l in 0..dm.nl {
             let lw = &self.layers[l];
             unsafe {
                 launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln1.ptr, self.xn.ptr, h_i, eps])?;
             }
-            self.blas.gemm_bf16(self.xn.ptr, lw.wqkv.ptr, self.qkv.ptr, 1, (nq + 4) * 64, h, 0.0)?;
+            self.linear(&lw.wqkv, self.xn.ptr, self.qkv.ptr, 1, 0.0)?;
             let li = self.index.as_ref().and_then(|ix| ix.layers.iter().position(|&x| x == l));
             let ti = self.tier_layer[l];
             // caché de la capa: completa [NKV][nmax] o dos niveles (anillo + caliente) [NKV][ld]
             let (ck, cv, ld, ring, arena, nu, u0) = match (ti, &self.tier) {
                 (Some(ti), Some(t)) => {
                     let (ck, cv) = t.kv_ptrs(ti);
-                    (ck, cv, t.ld, RING as i32, t.arena.dptr, t.nu as i32, (ti * 2) as i32)
+                    (ck, cv, t.ld, RING as i32, t.arena.dptr, t.nu as i32, (ti * nkv) as i32)
                 }
                 _ => {
                     let (ck, cv) = self.layer_cache(l);
@@ -59,44 +60,45 @@ impl Qwen2 {
             };
             let (c_i, z_i) = (1i32, 0i32);
             unsafe {
-                launch(&self.k.qkv, (1, (nq + 4) as u32, 1), (64, 1, 1), 0, s,
+                launch(&self.k.qkv, (1, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            dynp, ring, sink_i, arena, nu, u0, 0i32])?;
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
             if let (Some(ix), Some(li)) = (&self.index, li) {
-                let carry = ix.carry.at(li * 2 * 64 * 4);
-                let u0 = li * 2;
-                let (n64, n128, n448, zero_l) = (64i32, 128i32, 448i32, 0i64);
-                let (g64, g128, g448, gw1k, gw1q, gw2) = (64i64, 128i64, 448i64, (128 * 256) as i64, (448 * 256) as i64, (256 * 16) as i64);
+                let carry = ix.carry.at(li * nkv * d * 4);
+                let u0 = li * nkv;
+                let (dphi, dpsi) = (dm.dphi(), dm.dpsi());
+                let (nd, nphi, npsi, zero_l) = (d as i32, dphi as i32, dpsi as i32, 0i64);
+                let (gd, gphi, gpsi, gw1k, gw1q, gw2) = (d as i64, dphi as i64, dpsi as i64, (dphi * 256) as i64, (dpsi * 256) as i64, (256 * 16) as i64);
                 let (codes_g, scales_g) = ((self.nmax * 8) as i64, self.nmax as i64);
                 let (no, yes) = (0i32, 1i32);
                 unsafe {
-                    // código int4 del token nuevo (ambas cabezas): φ([k_t, k_{t-1}])
-                    launch(&ix.f_mlp1, (8, 2, 1), (256, 1, 1), 0, s,
-                        kargs![ix.kpre.ptr, g64, n64, carry, g64, n128, ix.wp("phi_w1", u0, 128 * 256), gw1k, ix.wp("phi_b1", u0, 256),
-                               ix.wp("k_mu", u0, 128), ix.wp("k_sd", u0, 128), g128, ix.hid.ptr, dynp, no])?;
-                    launch(&ix.f_mlp2, (2, 1, 1), (256, 1, 1), 0, s,
+                    // código int4 del token nuevo (todas las cabezas KV): φ([k_t, k_{t-1}])
+                    launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
+                        kargs![ix.kpre.ptr, gd, nd, carry, gd, nphi, ix.wp("phi_w1", u0, dphi * 256), gw1k, ix.wp("phi_b1", u0, 256),
+                               ix.wp("k_mu", u0, dphi), ix.wp("k_sd", u0, dphi), gphi, ix.hid.ptr, dynp, no])?;
+                    launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
                         kargs![ix.hid.ptr, ix.wp("phi_w2", u0, 256 * 16), gw2, ix.wp("phi_b2", u0, 16), null,
                                ix.codes.at(u0 * self.nmax * 8), codes_g, ix.scales.at(u0 * self.nmax * 2), scales_g, dynp, no])?;
                 }
-                dtod_async(carry, ix.kpre.ptr, 2 * 64 * 4, s)?;
+                dtod_async(carry, ix.kpre.ptr, nkv * d * 4, s)?;
                 if pruned {
                     let nbmax = (self.nmax - e.sink) / e.block;
                     let (zero_n, ldn) = (0i32, self.nmax as i64);
                     unsafe {
                         // consulta z = ψ(q del grupo), puntuación de los bloques lejanos y top-K
-                        launch(&ix.f_mlp1, (8, 2, 1), (256, 1, 1), 0, s,
-                            kargs![ix.qpre.ptr, g448, n448, ix.qpre.ptr, zero_l, n448, ix.wp("psi_w1", u0, 448 * 256), gw1q,
-                                   ix.wp("psi_b1", u0, 256), ix.wp("q_mu", u0, 448), ix.wp("q_sd", u0, 448), g448, ix.hid.ptr, dynp, yes])?;
-                        launch(&ix.f_mlp2, (2, 1, 1), (256, 1, 1), 0, s,
+                        launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
+                            kargs![ix.qpre.ptr, gpsi, npsi, ix.qpre.ptr, zero_l, npsi, ix.wp("psi_w1", u0, dpsi * 256), gw1q,
+                                   ix.wp("psi_b1", u0, 256), ix.wp("q_mu", u0, dpsi), ix.wp("q_sd", u0, dpsi), gpsi, ix.hid.ptr, dynp, yes])?;
+                        launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
                             kargs![ix.hid.ptr, ix.wp("psi_w2", u0, 256 * 16), gw2, ix.wp("psi_b2", u0, 16), ix.z.ptr,
                                    null, zero_l, null, zero_l, dynp, yes])?;
                         let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * 8);
                         let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
-                        launch(&ix.f_score, (nbmax.div_ceil(256) as u32, 2, 1), (256, 1, 1), 0, s,
+                        launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
                             kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
-                        launch(&ix.f_radix_dyn, (2, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i])?;
+                        launch(&ix.f_radix_dyn, (nkv as u32, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i])?;
                     }
                 }
             }
@@ -116,40 +118,40 @@ impl Qwen2 {
                 _ => (null, null, 0i32),
             };
             unsafe {
-                launch(&self.k.decode_blk, (splits as u32, 2, 1), (128, 1, 1), 0, s,
+                launch(&self.k.decode_blk, (splits as u32, nkv as u32, 1), (128, 1, 1), 0, s,
                     kargs![self.qrot.ptr, ck, cv, ld_i, blist, kmax_i, nblk, badd, sink_i, ring, dynp, self.pm.ptr, self.pl.ptr, self.pacc.ptr])?;
             }
             match (ti, &self.tier, pruned) {
                 (Some(ti), Some(t), true) => unsafe {
                     let err = self.io_out.dptr + 8;
-                    launch(&self.k.reduce_tier, (nq as u32, 1, 1), (64, 1, 1), 0, s,
+                    launch(&self.k.reduce_tier, (nq as u32, 1, 1), (d as u32, 1, 1), 0, s,
                         kargs![self.pm.ptr, self.pl.ptr, self.pacc.ptr, sp_i, self.attn_o.ptr, t.resp_dptr(ti), t.resp_flag_dptr(ti), dynp, err])?;
                     // promociones a la caché caliente en el stream lateral (fuera de la ruta crítica)
                     self.evs[l].record(s)?;
                     self.side.wait(&self.evs[l])?;
-                    let (nu_i, u0_i, sinkb, hot0, nbm) = (t.nu as i32, (ti * 2) as i32, (e.sink / 16) as i32, t.near as i32, t.nbmax as i32);
-                    launch(&self.k.promote, ((2 * t.cfg.promote_max).max(1) as u32, 1, 1), (256, 1, 1), 0, &self.side,
+                    let (nu_i, u0_i, sinkb, hot0, nbm) = (t.nu as i32, (ti * nkv) as i32, (e.sink / 16) as i32, t.near as i32, t.nbmax as i32);
+                    launch(&self.k.promote, ((nkv * t.cfg.promote_max).max(1) as u32, 1, 1), (256, 1, 1), 0, &self.side,
                         kargs![t.promo_dptr(ti), t.arena.dptr, nu_i, u0_i, sinkb, ck, cv, ld_i, hot0, t.blk2slot_ptr(ti), nbm])?;
                 },
                 _ => unsafe {
-                    launch(&self.k.reduce, (nq as u32, 1, 1), (64, 1, 1), 0, s,
+                    launch(&self.k.reduce, (nq as u32, 1, 1), (d as u32, 1, 1), 0, s,
                         kargs![self.pm.ptr, self.pl.ptr, self.pacc.ptr, sp_i, self.attn_o.ptr, null])?;
                 },
             }
-            self.blas.gemm_bf16(self.attn_o.ptr, lw.wo.ptr, self.x.ptr, 1, h, nq * 64, 1.0)?;
+            self.linear(&lw.wo, self.attn_o.ptr, self.x.ptr, 1, 1.0)?;
             unsafe {
                 launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln2.ptr, self.xn.ptr, h_i, eps])?;
             }
-            self.blas.gemm_bf16(self.xn.ptr, lw.wgu.ptr, self.gu.ptr, 1, 2 * i_sz, h, 0.0)?;
+            self.linear(&lw.wgu, self.xn.ptr, self.gu.ptr, 1, 0.0)?;
             unsafe {
                 launch(&self.k.silu, (i_sz.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.gu.ptr, self.act.ptr, i_i, one])?;
             }
-            self.blas.gemm_bf16(self.act.ptr, lw.wd.ptr, self.x.ptr, 1, h, i_sz, 1.0)?;
+            self.linear(&lw.wd, self.act.ptr, self.x.ptr, 1, 1.0)?;
         }
         unsafe {
             launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, self.norm.ptr, self.xn.ptr, h_i, eps])?;
         }
-        self.blas.gemm_bf16(self.xn.ptr, self.embed.ptr, self.logits.ptr, 1, v, h, 0.0)?;
+        self.lm_head()?;
         unsafe {
             launch(&self.k.argmax, (1, 1, 1), (1024, 1, 1), 0, s, kargs![self.logits.ptr, v_i, self.amax.ptr])?;
             launch(&self.k.finish, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.amax.ptr, dynp, self.io_out.dptr])?;
@@ -167,6 +169,7 @@ impl Qwen2 {
         if pos >= self.nmax {
             return Err(format!("posición {pos} fuera de la caché ({})", self.nmax).into());
         }
+        self.check_index()?;
         if self.cache_k.is_none() && self.tier_layer.iter().any(|t| t.is_none()) {
             return Err("sin caché completa todas las capas deben usar los dos niveles".into());
         }
@@ -238,7 +241,8 @@ impl Qwen2 {
         if self.cache_k.is_none() && nt < self.cfg.num_hidden_layers {
             return Err("sin caché completa todas las capas deben ser Memory con índice (preset sparse-all)".into());
         }
-        let mut t = Tier::new(gpu, nt, self.ecfg.sink, self.nmax, ix.kmax, cfg)?;
+        let dm = self.dims;
+        let mut t = Tier::new(gpu, nt, dm, self.ecfg.sink, self.nmax, ix.kmax, cfg)?;
         memset_async(t.blk2slot.ptr, 0xff, t.blk2slot.bytes, &self.stream)?;
         if let Some(n) = migrate {
             let (n_i, nmax_i, ld_i, sink_i, ring_i, nu_i) = (n as i32, self.nmax as i32, t.ld as i32, self.ecfg.sink as i32, RING as i32, t.nu as i32);
@@ -246,9 +250,9 @@ impl Qwen2 {
                 if let Some(ti) = *ti {
                     let (ck, cv) = self.layer_cache(l);
                     let (tk, tv) = t.kv_ptrs(ti);
-                    let u0 = (ti * 2) as i32;
+                    let u0 = (ti * dm.nkv) as i32;
                     unsafe {
-                        launch(&self.k.migrate, (n as u32, 4, 1), (64, 1, 1), 0, &self.stream,
+                        launch(&self.k.migrate, (n as u32, (2 * dm.nkv) as u32, 1), (dm.d as u32, 1, 1), 0, &self.stream,
                             kargs![ck, cv, nmax_i, n_i, tk, tv, ld_i, sink_i, ring_i, t.arena.dptr, nu_i, u0])?;
                     }
                 }

@@ -21,6 +21,11 @@ fn default_model() -> PathBuf {
     PathBuf::from(home).join(".cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B/snapshots/060db6499f32faf8b98477b0a26969ef7d8b9987")
 }
 
+/// Tokens por trozo de prefill (--cmax; 2048 por defecto).
+fn cmax_arg(args: &[String]) -> usize {
+    arg(args, "cmax").and_then(|v| v.parse().ok()).unwrap_or(2048)
+}
+
 fn tier_cfg(args: &[String]) -> TierCfg {
     let d = TierCfg::default();
     TierCfg {
@@ -45,9 +50,10 @@ fn tier_report(q: &Qwen2, before: [u64; 7]) -> String {
         100.0 * d[0] as f64 / sel as f64, d[1] as f64 / nl, d[2] as f64 / nl, d[3] as f64 / 1e3 / nl, d[6] as f64 / 1e3 / nl, d[5] as f64 / 1e3 / nl)
 }
 
-/// Factor YaRN para un contexto total de n tokens (mismo criterio que py/day2.py).
-fn yarn_for(n: usize) -> f64 {
-    if n <= 32768 { 1.0 } else { 2f64.powi((usize::BITS - ((n - 1) / 32768).leading_zeros()) as i32) }
+/// Factor YaRN para un contexto de n tokens con un modelo de `native` posiciones (criterio de py/day2.py con
+/// native = 32768): sin escalado si cabe; si no, la potencia de 2 que lo cubre.
+fn yarn_for(n: usize, native: usize) -> f64 {
+    if n <= native { 1.0 } else { 2f64.powi((usize::BITS - ((n - 1) / native).leading_zeros()) as i32) }
 }
 
 /// Cifras (tokens 15..24 de Qwen) de una secuencia generada.
@@ -138,10 +144,10 @@ fn real_main() -> Result<()> {
             let mode = arg(&args, "mode").unwrap_or_else(|| "graph".into());
             let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Dense);
             let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
-            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, 2048)?;
+            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args))?;
             q.use_graph = mode == "graph";
             if arg(&args, "dense").is_none() {
-                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 2048, keep)?);
+                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, cmax_arg(&args), keep)?);
             }
             let (free1, _) = gpu.mem_info()?;
             let t0 = std::time::Instant::now();
@@ -200,8 +206,8 @@ fn real_main() -> Result<()> {
                 let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
                 // con dos niveles y prefill de tensor cores el KV va directo al anillo + arena (sin caché completa)
                 let native = tiered && pmode != PrefillMode::Fp32;
-                let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 2048, !native)?;
-                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 2048, keep)?);
+                let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !native)?;
+                q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, cmax_arg(&args), keep)?);
                 if native {
                     q.enable_tier(&gpu, tier_cfg(&args), None)?;
                 }
@@ -267,10 +273,10 @@ fn real_main() -> Result<()> {
             let gpu = Gpu::new(0)?;
             let nmax = (ids.len() + ngen + 64).div_ceil(64) * 64;
             let (free0, _) = gpu.mem_info()?;
-            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 2048, !tiered)?;
-            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok()).unwrap_or_else(|| yarn_for(ids.len()));
+            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !tiered)?;
+            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok()).unwrap_or_else(|| yarn_for(ids.len(), m.max_position_embeddings));
             q.set_yarn(yarn)?;
-            q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, 2048, keep)?);
+            q.index = Some(TokIndexGpu::load(&gpu, &index_path(&args), nmax, cmax_arg(&args), keep)?);
             if tiered {
                 q.enable_tier(&gpu, tier_cfg(&args), None)?;
             }

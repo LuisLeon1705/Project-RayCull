@@ -15,6 +15,18 @@ pub const PING_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ping.cub
 pub const ATTN_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn.cubin"));
 pub const TOKIDX_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx.cubin"));
 pub const MODEL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model.cubin"));
+/// Variantes para head_dim 128 (Qwen2.5-7B: 28 cabezas Q, 4 KV).
+pub const MODEL_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model_d128.cubin"));
+pub const TOKIDX_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128.cubin"));
+
+/// Cubins del modelo y del índice para una geometría (head_dim, cabezas Q, cabezas KV).
+pub fn engine_cubins(head_dim: usize, nq: usize, nkv: usize) -> Result<(&'static [u8], &'static [u8])> {
+    match (head_dim, nq, nkv) {
+        (64, 14, 2) => Ok((MODEL_CUBIN, TOKIDX_CUBIN)),
+        (128, 28, 4) => Ok((MODEL_CUBIN_D128, TOKIDX_CUBIN_D128)),
+        g => Err(format!("geometría sin kernels compilados (head_dim, Q, KV) = {g:?}; añádela en build.rs").into()),
+    }
+}
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

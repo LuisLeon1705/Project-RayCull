@@ -17,6 +17,14 @@ pub struct ModelConfig {
     pub vocab_size: usize,
     #[serde(default)]
     pub tie_word_embeddings: bool,
+    /// head_dim explícito (Llama-3 y otros); si falta, hidden_size / num_attention_heads.
+    #[serde(default, rename = "head_dim")]
+    pub head_dim_cfg: Option<usize>,
+    /// Escalado de RoPE declarado en config.json (yarn, llama3, ...), tal cual.
+    #[serde(default)]
+    pub rope_scaling: Option<serde_json::Value>,
+    #[serde(default)]
+    pub model_type: String,
 }
 
 impl ModelConfig {
@@ -25,7 +33,7 @@ impl ModelConfig {
         Ok(serde_json::from_str(&txt)?)
     }
     pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
+        self.head_dim_cfg.unwrap_or(self.hidden_size / self.num_attention_heads)
     }
     pub fn group(&self) -> usize {
         self.num_attention_heads / self.num_key_value_heads
@@ -47,6 +55,9 @@ impl ModelConfig {
             max_position_embeddings: 32768,
             vocab_size: 151936,
             tie_word_embeddings: true,
+            head_dim_cfg: None,
+            rope_scaling: None,
+            model_type: "qwen2".into(),
         }
     }
 }

@@ -3,6 +3,21 @@
 Motor de decode de contexto largo para Qwen2 (Qwen2.5-0.5B como modelo de trabajo) en Rust + CUDA.
 Cada decisión remite a una medición de las fases anteriores (`results/`).
 
+## 0. Modelos soportados
+
+| modelo | geometría (capas · Q/KV · head_dim) | pesos | KV por token (bf16) | estado |
+|---|---|---|---|---|
+| Qwen2.5-0.5B | 24 · 14/2 · 64 | bf16 (0,99 GB) | 12 KB | completo (E2–E5, prefill tensor cores) |
+| Qwen2.5-7B-Instruct-1M | 28 · 28/4 · 128 | int4 g128 propio (3,75 GB en VRAM; embedding 1 GB en RAM) | 57 KB | forward validado; índice en entrenamiento |
+
+- Los kernels se compilan una vez por geometría de cabeza (`build.rs`: `-DHD -DNQ -DNKV`); el resto sale de
+  config.json. Ambos modelos tienen G = 7, que asumen los kernels de atención.
+- int4 (`py/quantize_q4.py`): asimétrico por grupos de 128, RTN. GEMV propio en el decode y descuantización a
+  bf16 + cuBLAS en el prefill. Coste medido: +0,061 nats/token (perplejidad ×1,063).
+- El 7B con KV entero en VRAM solo cabe hasta ~40K tokens. Más allá, los dos niveles son obligatorios.
+- A 1M el arena int8 del 7B ocupa ~30 GB de RAM (Llama-3.1-8B necesitaría ~66 GB). Más allá de 256K,
+  Qwen2.5-7B-1M usa Dual Chunk Attention, que el motor aún no implementa.
+
 ## 1. Política de atención por capa
 
 | política | qué atiende | dónde vive su KV | evidencia |

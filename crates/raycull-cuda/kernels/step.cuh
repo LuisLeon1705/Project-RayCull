@@ -16,9 +16,22 @@ struct StepDyn {
     int pad[5];
 };
 
-// Arena int8 del nivel en RAM: tesela (bloque absoluto, unidad) = Kᵀ[64][16] i8 | V[16][64] i8 | escK[16] f32 | escV[16] f32
+// Geometría del modelo (se compila una variante por geometría: -DHD=64 -DNQ=14 -DNKV=2 o -DHD=128 -DNQ=28 -DNKV=4).
+#ifndef HD
+#define HD 64
+#endif
+#ifndef NQ
+#define NQ 14
+#endif
+#ifndef NKV
+#define NKV 2
+#endif
+
+// Arena int8 del nivel en RAM: tesela (bloque absoluto, unidad) = Kᵀ[HD][16] i8 | V[16][HD] i8 | escK[16] f32 | escV[16] f32
 // (K traspuesta: la CPU puntúa 8 tokens por vector sin sumas horizontales).
-#define TILE_BYTES (2 * 16 * 64 + 8 * 16)
+#define TILE_BYTES (2 * 16 * HD + 8 * 16)
+#define TILE_V (16 * HD)        // inicio de V en la tesela
+#define TILE_SC (32 * HD)       // inicio de las escalas
 
 // `ring` debe ser potencia de 2.
 __device__ __forceinline__ int ring_slot(int p, int sink, int ring) { return p < sink ? p : sink + ((p - sink) & (ring - 1)); }

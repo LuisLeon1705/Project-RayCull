@@ -49,8 +49,9 @@ class TokIndex(nn.Module):
         return self.psi((q - self.q_mu) / self.q_sd)
 
 
-def unit_data(rec, layers, nkv=2):
+def unit_data(rec, layers, nkv=None):
     """Del registro de extracción (24 capas) toma las capas `layers` → U = len(layers)·nkv unidades."""
+    nkv = nkv or rec.get("nkv", 2)
     all_layers = rec["layers"]
     li = [all_layers.index(l) for l in layers]
     keys = rec["keys"][li]  # [L, nkv, N, hd]
@@ -63,6 +64,7 @@ def unit_data(rec, layers, nkv=2):
         "q": q.view(Q, L, nkv, G, hd).permute(1, 2, 0, 3, 4).reshape(L * nkv, Q, G * hd),
         "qh": q.view(Q, L, nkv, G, hd).permute(1, 2, 3, 0, 4).reshape(L * nkv, G, Q, hd),  # por cabeza
         "pos": rec["pos"], "yarn": rec["yarn"],
+        "theta": rec.get("theta", 1e6), "orig_max": rec.get("orig_max", 32768),
     }
 
 
@@ -79,8 +81,9 @@ def teacher_tokens(u, S, chunk=8):
     out = []
     for a in range(0, U, chunk):
         keys = keys_all[a:a + chunk].to(DEV).float()
-        kp = rope_apply(keys, torch.arange(N), u["yarn"])
-        qp = rope_apply(u["qh"][a:a + chunk].to(DEV).float(), pos, u["yarn"])  # [u, G, Q, hd]
+        th, om = u.get("theta", 1e6), u.get("orig_max", 32768)
+        kp = rope_apply(keys, torch.arange(N), u["yarn"], th, om)
+        qp = rope_apply(u["qh"][a:a + chunk].to(DEV).float(), pos, u["yarn"], th, om)  # [u, G, Q, hd]
         lg = torch.einsum("ugqd,und->ugqn", qp, kp) / hd**0.5
         p = torch.softmax(lg.masked_fill(~causal[None, None], -float("inf")), -1).mean(1)  # [u, Q, N]
         out.append(p * far[None])
@@ -91,8 +94,9 @@ def teacher_tokens(u, S, chunk=8):
 
 def train_tok(units, d, S=16, epochs=20, lr=2e-3, seed=0, log=print):
     torch.manual_seed(seed)
-    U = units[0]["keys"].shape[0]
-    model = TokIndex(U, d).to(DEV)
+    U, _, hd = units[0]["keys"].shape
+    G = units[0]["q"].shape[-1] // hd
+    model = TokIndex(U, d, hd=hd, G=G).to(DEV)
     with torch.no_grad():
         kk = torch.cat([with_prev(u["keys"].float())[:, ::8] for u in units[:30]], 1).to(DEV)
         qq = torch.cat([u["q"].float() for u in units[:30]], 1).to(DEV)

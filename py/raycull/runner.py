@@ -104,8 +104,8 @@ def select(score, cand, keep):
     return (rank < K.view(1, -1, 1)) & cand.unsqueeze(0)
 
 
-def rope_apply(x, pos, factor):
-    inv, att = yarn_inv_freq(x.shape[-1], 1e6, factor, 32768)
+def rope_apply(x, pos, factor, theta=1e6, orig_max=32768):
+    inv, att = yarn_inv_freq(x.shape[-1], theta, factor, orig_max)
     f = pos.float().to(x.device)[:, None] * inv.to(x.device)[None, :]
     emb = torch.cat([f, f], -1)
     return x * (emb.cos() * att) + rotate_half(x) * (emb.sin() * att)
