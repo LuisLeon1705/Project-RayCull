@@ -92,13 +92,15 @@ def teacher_tokens(u, S, chunk=8):
     return pf, pf.sum(-1), far
 
 
-def train_tok(units, d, S=16, epochs=20, lr=2e-3, seed=0, log=print):
+def train_tok(units, d, S=16, epochs=20, lr=2e-3, seed=0, log=print, cache_teacher=True):
+    """cache_teacher=False recalcula la atención del profesor en cada paso (barato en GPU) en vez de guardar
+    [U, Q, N] fp16 por secuencia en RAM (~90 MB por secuencia de 32K con U=28)."""
     torch.manual_seed(seed)
     U, _, hd = units[0]["keys"].shape
     G = units[0]["q"].shape[-1] // hd
     model = TokIndex(U, d, hd=hd, G=G).to(DEV)
     with torch.no_grad():
-        kk = torch.cat([with_prev(u["keys"].float())[:, ::8] for u in units[:30]], 1).to(DEV)
+        kk = torch.cat([with_prev(u["keys"])[:, ::8].float() for u in units[:30]], 1).to(DEV)  # .float() copia solo el submuestreo
         qq = torch.cat([u["q"].float() for u in units[:30]], 1).to(DEV)
         model.k_mu.copy_(kk.mean(1, keepdim=True)); model.k_sd.copy_(kk.std(1, keepdim=True) + 1e-3)
         model.q_mu.copy_(qq.mean(1, keepdim=True)); model.q_sd.copy_(qq.std(1, keepdim=True) + 1e-3)
@@ -114,10 +116,13 @@ def train_tok(units, d, S=16, epochs=20, lr=2e-3, seed=0, log=print):
 
     def step(i, train=True):
         u = units[i]
-        if i not in tcache:
+        if not cache_teacher:
             pf, fm, far = teacher_tokens(u, S)
-            tcache[i] = (pf.half().cpu(), fm.cpu(), far.cpu())
-        pf, fm, far = (x.to(DEV) for x in tcache[i])
+        else:
+            if i not in tcache:
+                pf, fm, far = teacher_tokens(u, S)
+                tcache[i] = (pf.half().cpu(), fm.cpu(), far.cpu())
+            pf, fm, far = (x.to(DEV) for x in tcache[i])
         pf = pf.float()
         keys = u["keys"].to(DEV).float()
         N = keys.shape[1]

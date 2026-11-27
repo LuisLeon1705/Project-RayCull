@@ -1,5 +1,6 @@
 """Recall de masa de atención del índice frente al oráculo (top-K bloques por masa real), por bloque de capas.
-Usa las últimas `n` secuencias extraídas (las de validación de train_tok, salvo el barajado). Uso: python bigindex_recall.py [n=8]"""
+Uso: python bigindex_recall.py [n=8] [modelos=big7b] [datos=big7b]
+  modelos: carpeta de py/data con models/blk*_d16.pt; datos: carpeta con blk*/ (usa sus últimas n secuencias)."""
 import glob
 import os
 import sys
@@ -11,10 +12,16 @@ from bigindex import DATA, S_BLOCK  # noqa: E402
 from raycull.tokindex import TokIndex, teacher_tokens, unit_data, with_prev  # noqa: E402
 
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+mdir = sys.argv[2] if len(sys.argv) > 2 else "big7b"
+ddir = sys.argv[3] if len(sys.argv) > 3 else mdir
 S = S_BLOCK
+INT4 = os.environ.get("INT4", "0") == "1"
 for b in range(4):
-    ck = torch.load(os.path.join(DATA, "big7b", "models", f"blk{b}_d16.pt"), weights_only=False)
-    files = sorted(glob.glob(os.path.join(DATA, "big7b", f"blk{b}", "*.pt")))[-n:]
+    mp = os.path.join(DATA, mdir, "models", f"blk{b}_d16.pt")
+    if not os.path.exists(mp):
+        continue
+    ck = torch.load(mp, weights_only=False)
+    files = sorted(glob.glob(os.path.join(DATA, ddir, f"blk{b}", "*.pt")))[-n:]
     acc = {k: [] for k in ["idx2", "orc2", "idx5", "orc5"]}
     mdl = None
     for f in files:
@@ -28,7 +35,11 @@ for b in range(4):
             pf, fm, far = teacher_tokens(u, S)
             keys = u["keys"].cuda().float()
             N = keys.shape[1]
-            sc = torch.einsum("uqd,und->uqn", mdl.queries(u["q"].cuda().float()), mdl.codes(with_prev(keys)))
+            cd = mdl.codes(with_prev(keys))
+            if INT4:  # como tok_mlp2 del motor: int4 simétrico por token, escala absmax/7
+                scl = cd.abs().amax(-1, keepdim=True).clamp_min(1e-6) / 7
+                cd = (cd / scl).round().clamp(-7, 7) * scl
+            sc = torch.einsum("uqd,und->uqn", mdl.queries(u["q"].cuda().float()), cd)
             NB = N // S
             P = pf / fm.clamp_min(1e-6).unsqueeze(-1)
             Pb = P[..., : NB * S].reshape(U, -1, NB, S).sum(-1)

@@ -52,24 +52,24 @@ def cmd_extract(a):
     for bi in range(len(blocks)):
         os.makedirs(os.path.join(DATA, a.out, f"blk{bi}"), exist_ok=True)
     for i in range(a.start, a.n):
-        kind = kinds[i % len(kinds)]  # 0 texto · 1 NIAH 1 · 2 NIAH 4 · 3 pasaje repetido (copia)
+        kind = kinds[i % len(kinds)]  # 0 texto · 1 NIAH 1 · 2 NIAH 4 · 3 pasaje repetido (copia) · 4 NIAH 8
         n = a.len - 16
         lo = W_LOCAL + 16 * S_BLOCK
         if kind == 0:
             ids = b.haystack(n)
-            q_pos = {rng.randrange(lo, n) for _ in range(40)}
+            q_pos = {rng.randrange(lo, n) for _ in range(a.queries)}
         elif kind == 3:
             ln = rng.choice([128, 256, 512])
             X = b.haystack(ln)
             hay = b.haystack(n - 2 * ln)
             cut = int(rng.uniform(0.05, 0.7) * len(hay))
             ids = hay[:cut] + X + hay[cut:] + X
-            q_pos = {rng.randrange(lo, n) for _ in range(16)} | {rng.randrange(n - ln + 4, n) for _ in range(28)}
+            q_pos = {rng.randrange(lo, n) for _ in range(a.queries * 2 // 5)} | {rng.randrange(n - ln + 4, n) for _ in range(a.queries * 3 // 5)}
         else:
-            p = b.niah(n - 12, 1 if kind == 1 else 4)
+            p = b.niah(n - 12, {1: 1, 2: 4, 4: 8}[kind])
             ans = b.enc(" " + p.answer)  # respuesta forzada: consultas en los tokens de la respuesta
             ids = p.ids + ans
-            q_pos = {rng.randrange(lo, len(p.ids)) for _ in range(32)} | set(range(len(p.ids) - 1, len(ids)))
+            q_pos = {rng.randrange(lo, len(p.ids)) for _ in range(a.queries - 8)} | set(range(len(p.ids) - 1, len(ids)))
         N = len(ids)
         q_pos = sorted(t for t in q_pos if t < N and (t + 1 - W_LOCAL) // S_BLOCK >= 8)
         qi = {t: j for j, t in enumerate(q_pos)}
@@ -101,17 +101,18 @@ def cmd_extract(a):
 
 def cmd_train(a):
     from raycull.tokindex import train_tok, unit_data
-    files = sorted(glob.glob(os.path.join(DATA, a.data, f"blk{a.block}", "*.pt")))
+    files = sorted(f for dd in a.data.split(",") for f in glob.glob(os.path.join(DATA, dd, f"blk{a.block}", "*.pt")))
     units, layers = [], None
     for f in files:
         rec = torch.load(f, weights_only=False)
         layers = rec["layers"]
         units.append(unit_data(rec, layers))
     print(f"bloque {a.block}: capas {layers}, {len(units)} secuencias, U = {units[0]['keys'].shape[0]}", flush=True)
-    mdl = train_tok(units, a.d, S=S_BLOCK, epochs=a.epochs, lr=a.lr)
-    os.makedirs(os.path.join(DATA, a.data, "models"), exist_ok=True)
+    mdl = train_tok(units, a.d, S=S_BLOCK, epochs=a.epochs, lr=a.lr, cache_teacher=False)
+    out = os.path.join(DATA, a.out or a.data.split(",")[0], "models")
+    os.makedirs(out, exist_ok=True)
     torch.save({"d": a.d, "S": S_BLOCK, "state": mdl.state_dict(), "layers": layers, "nkv": units[0]["keys"].shape[0] // len(layers)},
-               os.path.join(DATA, a.data, "models", f"blk{a.block}_d{a.d}.pt"))
+               os.path.join(out, f"blk{a.block}_d{a.d}.pt"))
 
 
 def cmd_export(a):
@@ -145,11 +146,13 @@ def main():
     p.add_argument("--chunk", type=int, default=4096)
     p.add_argument("--blocks", type=int, default=4)
     p.add_argument("--kinds", default="0,1,2,3")
+    p.add_argument("--queries", type=int, default=40, help="consultas por secuencia (además de las de la respuesta)")
     p.add_argument("--seed", type=int, default=21)
     p.add_argument("--out", default="big7b")
     p = sub.add_parser("train")
     p.add_argument("--data", default="big7b")
     p.add_argument("--block", type=int, required=True)
+    p.add_argument("--out", default=None, help="carpeta (en py/data) donde guardar el modelo; por defecto la primera de --data")
     p.add_argument("--d", type=int, default=16)
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--lr", type=float, default=2e-3)

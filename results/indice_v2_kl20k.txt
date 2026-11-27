@@ -1,0 +1,40 @@
+== raycull_tokidx_qwen25_7b_1m_d16 · --keep=0.05 · vram:sparse
+vram:fp32:full prefill 87.46 s (229 tok/s, lejano atendido 100.0 %) 
+vram:sparse    prefill 9.32 s (2147 tok/s, lejano atendido 5.0 %) 
+20000 tokens de prompt · argmax igual en 23/24 pasos (continuación forzada) · |Δlogit| máx 8.760 (en el top-1: 4.777)
+KL(A‖B) media 0.05620 nats · ΔNLL del token de referencia (B − A) +0.0630 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16 · --keep=0.05 · tier:sparse
+vram:fp32:full prefill 87.66 s (228 tok/s, lejano atendido 100.0 %) 
+tier:sparse    prefill 9.37 s (2135 tok/s, lejano atendido 5.0 %) aciertos 88.1 % · fallos a CPU 28/capa · promovidos 28/capa · CPU 62 µs/capa (pedido+LRU 36, atención 17)
+20000 tokens de prompt · argmax igual en 22/24 pasos (continuación forzada) · |Δlogit| máx 8.796 (en el top-1: 5.036)
+KL(A‖B) media 0.06569 nats · ΔNLL del token de referencia (B − A) +0.0646 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16 · --top-blocks=128 --ptop-blocks=128 · vram:sparse
+vram:fp32:full prefill 87.73 s (228 tok/s, lejano atendido 100.0 %) 
+vram:sparse    prefill 10.11 s (1978 tok/s, lejano atendido 35.4 %) 
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 8.856 (en el top-1: 4.040)
+KL(A‖B) media 0.04886 nats · ΔNLL del token de referencia (B − A) +0.0757 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16 · --top-blocks=128 --ptop-blocks=128 · tier:sparse
+vram:fp32:full prefill 87.73 s (228 tok/s, lejano atendido 100.0 %) 
+tier:sparse    prefill 14.10 s (1418 tok/s, lejano atendido 35.4 %) aciertos 89.9 % · fallos a CPU 52/capa · promovidos 52/capa · CPU 46 µs/capa (pedido+LRU 13, atención 25)
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 8.752 (en el top-1: 3.822)
+KL(A‖B) media 0.05352 nats · ΔNLL del token de referencia (B − A) +0.0828 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16_v2 · --keep=0.05 · vram:sparse
+vram:fp32:full prefill 87.74 s (228 tok/s, lejano atendido 100.0 %) 
+vram:sparse    prefill 9.32 s (2146 tok/s, lejano atendido 5.0 %) 
+20000 tokens de prompt · argmax igual en 22/24 pasos (continuación forzada) · |Δlogit| máx 9.262 (en el top-1: 5.156)
+KL(A‖B) media 0.09479 nats · ΔNLL del token de referencia (B − A) +0.1312 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16_v2 · --keep=0.05 · tier:sparse
+vram:fp32:full prefill 87.98 s (227 tok/s, lejano atendido 100.0 %) 
+tier:sparse    prefill 9.38 s (2133 tok/s, lejano atendido 5.0 %) aciertos 87.9 % · fallos a CPU 28/capa · promovidos 28/capa · CPU 41 µs/capa (pedido+LRU 13, atención 20)
+20000 tokens de prompt · argmax igual en 22/24 pasos (continuación forzada) · |Δlogit| máx 8.978 (en el top-1: 4.955)
+KL(A‖B) media 0.09759 nats · ΔNLL del token de referencia (B − A) +0.1331 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16_v2 · --top-blocks=128 --ptop-blocks=128 · vram:sparse
+vram:fp32:full prefill 87.75 s (228 tok/s, lejano atendido 100.0 %) 
+vram:sparse    prefill 10.11 s (1979 tok/s, lejano atendido 35.4 %) 
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 9.304 (en el top-1: 4.065)
+KL(A‖B) media 0.09318 nats · ΔNLL del token de referencia (B − A) +0.1360 nats/token
+== raycull_tokidx_qwen25_7b_1m_d16_v2 · --top-blocks=128 --ptop-blocks=128 · tier:sparse
+vram:fp32:full prefill 87.38 s (229 tok/s, lejano atendido 100.0 %) 
+tier:sparse    prefill 14.06 s (1423 tok/s, lejano atendido 35.4 %) aciertos 89.8 % · fallos a CPU 52/capa · promovidos 52/capa · CPU 41 µs/capa (pedido+LRU 11, atención 24)
+20000 tokens de prompt · argmax igual en 23/24 pasos (continuación forzada) · |Δlogit| máx 8.013 (en el top-1: 3.858)
+KL(A‖B) media 0.12412 nats · ΔNLL del token de referencia (B − A) +0.1774 nats/token

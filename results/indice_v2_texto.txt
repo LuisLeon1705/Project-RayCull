@@ -1,0 +1,24 @@
+== text7b_20000_5 · raycull_tokidx_qwen25_7b_1m_d16 · --keep=0.05
+20000 tokens de prompt · argmax igual en 247/256 pasos (continuación forzada) · |Δlogit| máx 6.385 (en el top-1: 3.846)
+KL(A‖B) media 0.01298 nats · ΔNLL del token de referencia (B − A) +0.0101 nats/token
+== text7b_20000_5 · raycull_tokidx_qwen25_7b_1m_d16 · --top-blocks=128 --ptop-blocks=128
+20000 tokens de prompt · argmax igual en 246/256 pasos (continuación forzada) · |Δlogit| máx 4.047 (en el top-1: 1.739)
+KL(A‖B) media 0.00707 nats · ΔNLL del token de referencia (B − A) +0.0005 nats/token
+== text7b_20000_5 · raycull_tokidx_qwen25_7b_1m_d16_v2 · --keep=0.05
+20000 tokens de prompt · argmax igual en 249/256 pasos (continuación forzada) · |Δlogit| máx 7.269 (en el top-1: 2.888)
+KL(A‖B) media 0.01311 nats · ΔNLL del token de referencia (B − A) +0.0103 nats/token
+== text7b_20000_5 · raycull_tokidx_qwen25_7b_1m_d16_v2 · --top-blocks=128 --ptop-blocks=128
+20000 tokens de prompt · argmax igual en 249/256 pasos (continuación forzada) · |Δlogit| máx 5.455 (en el top-1: 1.733)
+KL(A‖B) media 0.00720 nats · ΔNLL del token de referencia (B − A) +0.0016 nats/token
+== text7b_20000_6 · raycull_tokidx_qwen25_7b_1m_d16 · --keep=0.05
+20000 tokens de prompt · argmax igual en 227/256 pasos (continuación forzada) · |Δlogit| máx 3.757 (en el top-1: 1.967)
+KL(A‖B) media 0.02670 nats · ΔNLL del token de referencia (B − A) +0.0434 nats/token
+== text7b_20000_6 · raycull_tokidx_qwen25_7b_1m_d16 · --top-blocks=128 --ptop-blocks=128
+20000 tokens de prompt · argmax igual en 239/256 pasos (continuación forzada) · |Δlogit| máx 2.413 (en el top-1: 1.291)
+KL(A‖B) media 0.01269 nats · ΔNLL del token de referencia (B − A) +0.0088 nats/token
+== text7b_20000_6 · raycull_tokidx_qwen25_7b_1m_d16_v2 · --keep=0.05
+20000 tokens de prompt · argmax igual en 227/256 pasos (continuación forzada) · |Δlogit| máx 3.442 (en el top-1: 2.223)
+KL(A‖B) media 0.02641 nats · ΔNLL del token de referencia (B − A) +0.0335 nats/token
+== text7b_20000_6 · raycull_tokidx_qwen25_7b_1m_d16_v2 · --top-blocks=128 --ptop-blocks=128
+20000 tokens de prompt · argmax igual en 238/256 pasos (continuación forzada) · |Δlogit| máx 2.543 (en el top-1: 1.883)
+KL(A‖B) media 0.01232 nats · ΔNLL del token de referencia (B − A) +0.0064 nats/token

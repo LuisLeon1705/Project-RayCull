@@ -2,7 +2,7 @@
 //!   raycull plan [--ctx=262144] [--flows=1]       presupuesto de VRAM/RAM y cota de tokens/s por preset
 //!   raycull load [--model=DIR]                     carga los pesos a VRAM y valida los nombres de tensores
 //!   raycull generate --ref=results/ref_N.json [--dense=1|--preset=P] [--mode=graph|eager|legacy] [--tier=1]
-//!   raycull compare --ref=results/ref_N.json [--a=vram:fp32] [--b=tier:fp32]   dos configuraciones con los mismos tokens
+//!   raycull compare --ref=results/ref_N.json [--a=vram:fp32[:full]] [--b=tier:fp32]   dos configuraciones con los mismos tokens
 //!                    (KV vram|tier : prefill fp32|dense|sparse; tiercheck = alias con los valores por defecto)
 //!   raycull longctx --file=py/data/long/niah_N_S.json [--prefill=sparse|dense] [--pkeep=0.05] [--vram=1] [--gen=24]
 //!   raycull multineedle --file=py/data/long/multi_N_K_S.json [...]   una ingesta y una pregunta por aguja (rebobinando)
@@ -225,19 +225,25 @@ fn real_main() -> Result<()> {
             let ids = read_ids(&r["ids"]);
             let want = read_ids(&r["gen"]);
             let gpu = Gpu::new(0)?;
-            let nmax = (ids.len() + 64).div_ceil(64) * 64;
+            let nmax = (ids.len() + want.len() + 64).div_ceil(64) * 64;
             let cfgs = [arg(&args, "a").unwrap_or_else(|| "vram:fp32".into()), arg(&args, "b").unwrap_or_else(|| "tier:fp32".into())];
             let mut runs: Vec<(Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
             for cfg in &cfgs {
-                let (kv, pm) = cfg.split_once(':').ok_or("configuración: kv:prefill")?;
+                // kv:prefill[:full] — «full» = todas las capas densas (atención completa, la referencia del índice)
+                let mut parts = cfg.split(':');
+                let (kv, pm) = (parts.next().unwrap(), parts.next().ok_or("configuración: kv:prefill[:full]")?);
+                let full = parts.next() == Some("full");
                 let tiered = kv == "tier";
                 let pmode = PrefillMode::parse(pm).ok_or("prefill: fp32|dense|sparse")?;
                 let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::SparseAll);
                 let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
                 if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
                 apply_budget(&args, &mut ecfg);
-            let keep = ecfg.keep;
-            let kmax_ix = ecfg.kmax_for(nmax);
+                if full {
+                    ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
+                }
+                let keep = ecfg.keep;
+                let kmax_ix = ecfg.kmax_for(nmax);
                 let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
                 // con dos niveles y prefill de tensor cores el KV va directo al anillo + arena (sin caché completa)
                 let native = tiered && pmode != PrefillMode::Fp32;
@@ -266,6 +272,7 @@ fn real_main() -> Result<()> {
             let mut maxd = 0f32;
             let mut maxtop = 0f32;
             let (mut kl, mut dnll) = (0f64, 0f64);
+            let mut kls = Vec::new();
             let lsm = |l: &[f32]| -> Vec<f64> {
                 let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
                 let z = l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
@@ -277,7 +284,9 @@ fn real_main() -> Result<()> {
                 let ia = la.iter().enumerate().max_by(|x, y| x.1.partial_cmp(y.1).unwrap()).unwrap().0;
                 maxtop = maxtop.max((la[ia] - lb[ia]).abs());
                 let (pa, pb) = (lsm(la), lsm(lb));
-                kl += pa.iter().zip(&pb).map(|(x, y)| x.exp() * (x - y)).sum::<f64>();
+                let k1 = pa.iter().zip(&pb).map(|(x, y)| x.exp() * (x - y)).sum::<f64>();
+                kls.push(k1);
+                kl += k1;
                 let next = want[i + 1] as usize;
                 dnll += pa[next] - pb[next];
             }
@@ -285,6 +294,7 @@ fn real_main() -> Result<()> {
             println!("{} tokens de prompt · argmax igual en {same}/{} pasos (continuación forzada) · |Δlogit| máx {maxd:.3} (en el top-1: {maxtop:.3})",
                 ids.len(), a.0.len());
             println!("KL(A‖B) media {:.5} nats · ΔNLL del token de referencia (B − A) {:+.4} nats/token", kl / n, dnll / n);
+            println!("KL por paso: {}", kls.iter().map(|k| format!("{k:.3}")).collect::<Vec<_>>().join(" "));
             println!("A {:<12}: {:?}", cfgs[0], a.0);
             println!("B {:<12}: {:?}", cfgs[1], b.0);
         }
