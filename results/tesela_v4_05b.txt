@@ -1,0 +1,12 @@
+== ../rc_v3/target/release/raycull.exe · 0.5B vram:dense vs tier:dense
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 2.366 (en el top-1: 0.620)
+KL(A‖B) media 0.01335 nats · ΔNLL del token de referencia (B − A) -0.0287 nats/token
+== ../rc_v3/target/release/raycull.exe · 0.5B vram:dense vs tier:sparse
+20000 tokens de prompt · argmax igual en 21/24 pasos (continuación forzada) · |Δlogit| máx 4.534 (en el top-1: 2.145)
+KL(A‖B) media 0.04118 nats · ΔNLL del token de referencia (B − A) -0.0593 nats/token
+== target/release/raycull.exe · 0.5B vram:dense vs tier:dense
+20000 tokens de prompt · argmax igual en 24/24 pasos (continuación forzada) · |Δlogit| máx 2.258 (en el top-1: 0.831)
+KL(A‖B) media 0.02210 nats · ΔNLL del token de referencia (B − A) -0.0168 nats/token
+== target/release/raycull.exe · 0.5B vram:dense vs tier:sparse
+20000 tokens de prompt · argmax igual en 23/24 pasos (continuación forzada) · |Δlogit| máx 3.954 (en el top-1: 1.845)
+KL(A‖B) media 0.03650 nats · ΔNLL del token de referencia (B − A) -0.0540 nats/token

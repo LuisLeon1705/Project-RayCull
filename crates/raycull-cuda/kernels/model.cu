@@ -76,10 +76,10 @@ extern "C" __global__ void argmax_f32(const float* __restrict__ v, int n, int* _
     }
 }
 
-// ---------------------------------------------------------------- arena (RAM, zero-copy), tesela v3
-// Rota (signos de la unidad `su` + Walsh-Hadamard) y cuantiza a 3 bits un vector de D valores (un valor por hilo,
-// CTA de D hilos) y lo escribe en la tesela de (pos, unidad u) del arena. `isv` = 0 para K, 1 para V.
-__device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos, float v, int isv, int apos0, int su) {
+// ---------------------------------------------------------------- arena (RAM, zero-copy), tesela v4
+// V: rota (signos de la unidad `su` + Walsh-Hadamard) y cuantiza a 3 bits un vector de D valores (un valor por hilo,
+// CTA de D hilos) y lo escribe en la tesela de (pos, unidad u) del arena. K va por grupos (kgroup_put).
+__device__ __forceinline__ void arena_put_v(uint8_t* arena, int nu, int u, int pos, float v, int apos0, int su) {
     __shared__ float rv[D];
     __shared__ unsigned char cd[D];
     __shared__ float ws[D / 32];
@@ -93,24 +93,15 @@ __device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos
         __syncthreads();
     }
     const float x = rv[i] * rsqrtf((float)D);
-    float ss = isv ? x * x : fabsf(x);  // V: suma de cuadrados (RMS); K: máximo absoluto
-    for (int o = 16; o > 0; o >>= 1) {
-        const float y = __shfl_xor_sync(0xffffffffu, ss, o);
-        ss = isv ? ss + y : fmaxf(ss, y);
-    }
+    float ss = x * x;
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     if ((i & 31) == 0) ws[i >> 5] = ss;
     __syncthreads();
     float tot = 0.f;
 #pragma unroll
-    for (int w = 0; w < D / 32; ++w) tot = isv ? tot + ws[w] : fmaxf(tot, ws[w]);
+    for (int w = 0; w < D / 32; ++w) tot += ws[w];
     uint8_t* t = arena + ((size_t)((pos - apos0) >> 4) * nu + u) * TILE_BYTES;
     const int tt = pos & 15;
-    if (!isv) {  // K: int8 simétrico del vector rotado
-        const float sc = fmaxf(tot, 1e-8f) / 127.f;
-        reinterpret_cast<int8_t*>(t)[tt * D + i] = (int8_t)rintf(x / sc);
-        if (i == 0) reinterpret_cast<__half*>(t + TILE_SC)[tt] = __float2half(sc);
-        return;
-    }
     const float sc = fmaxf(sqrtf(tot / D), 1e-8f);
     cd[i] = (unsigned char)tq_code(x / sc);
     __syncthreads();
@@ -121,7 +112,53 @@ __device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos
         uint8_t* dst = t + TILE_V + tt * QB3 + 3 * i;
         dst[0] = (uint8_t)w; dst[1] = (uint8_t)(w >> 8); dst[2] = (uint8_t)(w >> 16);
     }
-    if (i == 0) reinterpret_cast<__half*>(t + TILE_SC)[16 + tt] = __float2half(sc);
+    if (i == 0) reinterpret_cast<__half*>(t + TILE_SC)[tt] = __float2half(sc);
+}
+
+// K de grupos completos de KGRP tokens → códigos int4 por canal en las teselas + estadísticas (mín, esc) f16.
+// Lee las filas bf16 de la caché de la capa ck [NKV][ld][D] (anillo si ring > 0, por posición si ring = 0).
+// Grupos absolutos g0 .. g0+ng−1; teselas contadas desde la posición tpos0 y estadísticas desde el grupo gpos0
+// (el prefill escribe en búferes de VRAM del trozo; el decode y la migración directamente en el arena mapeado).
+// Decode estático: con `dyn`, solo actúa si dyn->pos cierra un grupo (pos+1 múltiplo de KGRP) y ese es el grupo.
+// grid (ng, NKV), block D (un hilo por canal).
+extern "C" __global__ void __launch_bounds__(128)
+kgroup_put(const bf16* __restrict__ ck, int ld, int sink, int ring, int g0, const StepDyn* __restrict__ dyn,
+           uint8_t* __restrict__ tiles, int nu, int u0, int tpos0, uint8_t* __restrict__ kst, int gpos0) {
+    if (dyn) {
+        const int p1 = dyn->pos + 1;
+        if (p1 % KGRP) return;
+        g0 = p1 / KGRP - 1;
+    }
+    const int grp = g0 + blockIdx.x, hv = blockIdx.y, c = threadIdx.x;
+    __shared__ unsigned char cs[KGRP][D];
+    const bf16* kb = ck + (size_t)hv * ld * D;
+    float lo = 3.4e38f, hi = -3.4e38f;
+    for (int r = 0; r < KGRP; ++r) {
+        const int p = grp * KGRP + r;
+        const float x = __bfloat162float(kb[(size_t)(ring ? ring_slot(p, sink, ring) : p) * D + c]);
+        lo = fminf(lo, x); hi = fmaxf(hi, x);
+    }
+    // estadísticas redondeadas a f16 antes de cuantizar (las mismas que usará el decodificador)
+    const __half lo_h = __float2half(lo);
+    const float lo_f = __half2float(lo_h);
+    const __half sc_h = __float2half(fmaxf(hi - lo_f, 1e-6f) / 15.f);
+    const float sc_f = fmaxf(__half2float(sc_h), 1e-8f);
+    for (int r = 0; r < KGRP; ++r) {
+        const int p = grp * KGRP + r;
+        const float x = __bfloat162float(kb[(size_t)(ring ? ring_slot(p, sink, ring) : p) * D + c]);
+        cs[r][c] = (unsigned char)fminf(fmaxf(rintf((x - lo_f) / sc_f), 0.f), 15.f);
+    }
+    __half* st = reinterpret_cast<__half*>(kst + ((size_t)(grp - gpos0) * nu + u0 + hv) * KST_BYTES);
+    st[c] = lo_h;
+    st[D + c] = sc_h;
+    __syncthreads();
+    // KGRP filas × D/2 bytes: cada hilo escribe bytes de canales consecutivos
+    for (int i = c; i < KGRP * KB4; i += D) {
+        const int r = i / KB4, j = i % KB4;
+        const int p = grp * KGRP + r;
+        uint8_t* t = tiles + ((size_t)((p - tpos0) >> 4) * nu + u0 + hv) * TILE_BYTES;
+        t[(p & 15) * KB4 + j] = (uint8_t)(cs[r][2 * j] | (cs[r][2 * j + 1] << 4));
+    }
 }
 
 // ---------------------------------------------------------------- QKV: sesgo + RoPE (+YaRN) + escritura en caché
@@ -129,9 +166,9 @@ __device__ __forceinline__ void arena_put(uint8_t* arena, int nu, int u, int pos
 // Salidas: q_rot f32 [NQ][C][D]; caché K/V bf16 [NKV][Nmax][D] (puntero de la capa) en posiciones start..;
 // opcionales (si no nulos): q_pre f32 [C][NQ][D], k_pre f32 [C][NKV][D] (para el índice por token).
 // Decode estático: si `dyn` no es nulo, start = dyn->pos. KV de dos niveles: si ring > 0 la caché es un
-// anillo (sumidero + ring) y la posición p va a ring_slot(p); si `arena` no es nulo, K (rotada) y V se
-// copian además en int8 al arena en RAM (unidades u0, u0+1 de nu), con las teselas contadas desde la posición
-// `apos0` (múltiplo de 16; el prefill las construye en VRAM y las copia al arena por trozos).
+// anillo (sumidero + ring) y la posición p va a ring_slot(p); si `arena` no es nulo, V (rotada, 3 bits) se
+// copia además al arena en RAM (unidades u0.. de nu), con las teselas contadas desde la posición `apos0`
+// (múltiplo de 16; el prefill las construye en VRAM y las copia al arena por trozos). K va por grupos: kgroup_put.
 extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* __restrict__ bias, const float* __restrict__ inv_freq,
                                     float att, int C, int start, int Nmax, float* __restrict__ q_rot, bf16* __restrict__ ck,
                                     bf16* __restrict__ cv, float* __restrict__ q_pre, float* __restrict__ k_pre,
@@ -146,7 +183,7 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
     if (h >= NQ + NKV) {  // V
         const int hv = h - NQ - NKV;
         cv[((size_t)hv * Nmax + slot) * D + i] = __float2bfloat16(x);
-        if (arena) arena_put(arena, nu, u0 + hv, pos, x, 1, apos0, sgn_u0 + hv);
+        if (arena) arena_put_v(arena, nu, u0 + hv, pos, x, apos0, sgn_u0 + hv);
         return;
     }
     __shared__ float sx[D];
@@ -179,7 +216,6 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
         const float y = rope(dca_L ? pos % dca_L : pos);
         ck[((size_t)(h - NQ) * Nmax + slot) * D + i] = __float2bfloat16(y);
         if (k_pre) k_pre[((size_t)r * NKV + (h - NQ)) * D + i] = x;
-        if (arena) arena_put(arena, nu, u0 + h - NQ, pos, y, 0, apos0, sgn_u0 + h - NQ);
     }
 }
 
@@ -563,61 +599,92 @@ extern "C" __global__ void attn_reduce_tier(const float* __restrict__ pm, const 
     out[h * D + d] = __float2bfloat16(A / L);
 }
 
-// Aplica las promociones que decidió la LRU de la CPU: copia el bloque del arena int8 (RAM, zero-copy) a su
-// ranura de la caché caliente (bf16) y actualiza blk2slot. promo (host mapeado): [0] = n, entradas desde
-// [4]: (g, bloque lejano, ranura, bloque expulsado o -1). Un CTA por entrada (grid ≥ n): cada uno trae su
-// tesela con cargas de 16 B emitidas a la vez (una sola latencia de PCIe por CTA). block 256.
+// Aplica las promociones que decidió la LRU de la CPU: copia el bloque del arena (RAM, zero-copy) a su ranura de
+// la caché caliente (int8 por fila, en el espacio rotado) y actualiza blk2slot. promo (host mapeado): [0] = n,
+// entradas desde [4]: (g, bloque lejano, ranura, bloque expulsado o -1). Un CTA por entrada (grid ≥ n): cada uno
+// trae su tesela con cargas de 16 B emitidas a la vez (una sola latencia de PCIe por CTA). block 256.
+// K (int4 por canal) se descuantiza con las estadísticas de su grupo, se rota (signos + Walsh-Hadamard) y se
+// cuantiza a int8 por fila; V (3 bits rotada) se recuantiza a int8 por fila sin des-rotar.
 extern "C" __global__ void __launch_bounds__(256)
-tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, int nu, int u0, int sinkb,
-             int8_t* __restrict__ hk8, int8_t* __restrict__ hv8, float* __restrict__ hks, float* __restrict__ hvs, int hrows,
-             int* __restrict__ blk2slot, int nbmax) {
+tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, const uint8_t* __restrict__ kst, int nu, int u0,
+             int sinkb, int8_t* __restrict__ hk8, int8_t* __restrict__ hv8, float* __restrict__ hks, float* __restrict__ hvs,
+             int hrows, int* __restrict__ blk2slot, int nbmax) {
     const int e = blockIdx.x;
     if (e >= promo[0]) return;
     const int4 ent = reinterpret_cast<const int4*>(promo)[1 + e];  // (g, b, s, old)
     const int g = ent.x, b = ent.y, s = ent.z, old = ent.w;
-    const uint4* tile = reinterpret_cast<const uint4*>(arena + ((size_t)(sinkb + b) * nu + u0 + g) * TILE_BYTES);
-    // la caché caliente vive en el espacio rotado del arena: K se copia tal cual (int8 rotado) y V (3 bits
-    // rotado) se recuantiza a int8 por fila
+    const int ab = sinkb + b;  // bloque absoluto
+    const uint4* tile = reinterpret_cast<const uint4*>(arena + ((size_t)ab * nu + u0 + g) * TILE_BYTES);
+    const uint4* stp = reinterpret_cast<const uint4*>(kst + ((size_t)(ab / 4) * nu + u0 + g) * KST_BYTES);
     __shared__ uint4 st[(TILE_BYTES + 15) / 16];
+    __shared__ uint4 ss[KST_BYTES / 16];
+    __shared__ float kb[16][D];
     __shared__ float vb[16][D];
-    __shared__ float rs[16];
+    __shared__ float rk[16], rs[16];
     for (int i = threadIdx.x; i < TILE_BYTES / 16; i += blockDim.x) st[i] = tile[i];
+    for (int i = threadIdx.x; i < KST_BYTES / 16; i += blockDim.x) ss[i] = stp[i];
     __syncthreads();
     const uint8_t* qu = reinterpret_cast<const uint8_t*>(st);
     const __half* sc = reinterpret_cast<const __half*>(qu + TILE_SC);
-    const size_t r0 = (size_t)g * hrows + s * 16;
-    for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) hk8[r0 * D + i] = reinterpret_cast<const int8_t*>(qu)[i];
+    const __half* klo = reinterpret_cast<const __half*>(ss);
+    for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
+        const int t = i / D, c = i % D;
+        const unsigned code = (qu[t * KB4 + c / 2] >> (4 * (c & 1))) & 15u;
+        kb[t][c] = (__half2float(klo[c]) + (float)code * __half2float(klo[D + c])) * tq_sign(u0 + g, c);
+    }
     for (int gi = threadIdx.x; gi < 16 * (D / 8); gi += blockDim.x) {
         const int tt = gi / (D / 8), grp = gi % (D / 8);
         const unsigned w = tq_word(qu + TILE_V + tt * QB3, grp);
-        const float scale = __half2float(sc[16 + tt]);
+        const float scale = __half2float(sc[tt]);
 #pragma unroll
         for (int j = 0; j < 8; ++j) vb[tt][8 * grp + j] = tq_level(w >> (3 * j)) * scale;
     }
     __syncthreads();
-    if (threadIdx.x < 16) {
-        hks[r0 + threadIdx.x] = __half2float(sc[threadIdx.x]);
+    // Walsh-Hadamard de las 16 filas de K (sin normalizar; la norma 1/√D va en la escala)
+    for (int h = 1; h < D; h <<= 1) {
+        for (int i = threadIdx.x; i < 16 * D / 2; i += blockDim.x) {
+            const int t = i / (D / 2), j = i % (D / 2);
+            const int i0 = (j / h) * 2 * h + j % h;
+            const float a = kb[t][i0], c2 = kb[t][i0 + h];
+            kb[t][i0] = a + c2;
+            kb[t][i0 + h] = a - c2;
+        }
+        __syncthreads();
+    }
+    const size_t r0 = (size_t)g * hrows + s * 16;
+    if (threadIdx.x < 32) {
+        const int t = threadIdx.x & 15;
+        const bool isk = threadIdx.x < 16;
         float am = 0.f;
-        for (int c = 0; c < D; ++c) am = fmaxf(am, fabsf(vb[threadIdx.x][c]));
-        rs[threadIdx.x] = fmaxf(am, 1e-8f) / 127.f;
-        hvs[r0 + threadIdx.x] = rs[threadIdx.x];
+        for (int c = 0; c < D; ++c) am = fmaxf(am, fabsf(isk ? kb[t][c] : vb[t][c]));
+        if (isk) {
+            rk[t] = fmaxf(am, 1e-8f) / 127.f;
+            hks[r0 + t] = rk[t] * rsqrtf((float)D);
+        } else {
+            rs[t] = fmaxf(am, 1e-8f) / 127.f;
+            hvs[r0 + t] = rs[t];
+        }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) hv8[r0 * D + i] = (int8_t)rintf(vb[i / D][i % D] / rs[i / D]);
+    for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
+        hk8[r0 * D + i] = (int8_t)rintf(kb[i / D][i % D] / rk[i / D]);
+        hv8[r0 * D + i] = (int8_t)rintf(vb[i / D][i % D] / rs[i / D]);
+    }
     if (threadIdx.x == 0) {
         if (old >= 0) blk2slot[(size_t)g * nbmax + old] = -1;
         blk2slot[(size_t)g * nbmax + b] = s;
     }
 }
 
-// Pasa la caché completa de una capa (tras el prefill) a dos niveles: todas las posiciones < n al arena int8
-// y las residentes (sumidero + últimas `ring`) al anillo. grid (n, 2·NKV: K0..K(NKV-1) V0..), block D.
+// Pasa la caché completa de una capa (tras el prefill) a dos niveles: V de todas las posiciones < n al arena y las
+// residentes (sumidero + últimas `ring`) al anillo; K de los grupos completos se escribe después con kgroup_put (el
+// grupo incompleto del final lo cierra el decode desde el anillo). grid (n, 2·NKV: K0..K(NKV-1) V0..), block D.
 extern "C" __global__ void tier_migrate(const bf16* __restrict__ ck, const bf16* __restrict__ cv, int Nmax, int n, bf16* __restrict__ tk,
                                         bf16* __restrict__ tv, int ld, int sink, int ring, uint8_t* __restrict__ arena, int nu, int u0) {
     const int p = blockIdx.x, hv = blockIdx.y % NKV, isv = blockIdx.y / NKV, i = threadIdx.x;
     const bf16* src = (isv ? cv : ck) + ((size_t)hv * Nmax + p) * D;
     const bf16 x = src[i];
-    arena_put(arena, nu, u0 + hv, p, __bfloat162float(x), isv, 0, u0 + hv);
+    if (isv) arena_put_v(arena, nu, u0 + hv, p, __bfloat162float(x), 0, u0 + hv);
     if (p < sink || p >= max(sink, n - ring)) (isv ? tv : tk)[((size_t)hv * ld + ring_slot(p, sink, ring)) * D + i] = x;
 }
 
@@ -644,8 +711,9 @@ __device__ __forceinline__ unsigned pack_bf16(float lo, float hi) {
 // posiciones caen en [kp_lo, kp_hi), y acumula el estado online (o, m, l) en `st` [C][NQ][D+2] entre llamadas
 // (ini: empieza de cero; fin: normaliza y escribe `out`). Así la VRAM del lejano no depende del contexto y las
 // tres regiones de Dual Chunk Attention se atienden con su variante de q (el puntero q_rot de cada llamada).
-// Copia del lejano: stg_mode 0 = [fb − stg_base][NKV][TILE] (segmento contiguo); 1 = compacta
-// [g][tesela][kt][TILE] (solo los bloques elegidos, reunidos con gather_tiles).
+// Copia del lejano: stg_mode 0 = [fb − stg_base][NKV][TILE] (segmento contiguo) con estadísticas de K
+// kstg [grupo − grupo del primer bloque][NKV][KST]; 1 = compacta [g][tesela][kt][TILE] y kstg [g][tesela][kt][KST]
+// (solo los bloques elegidos, reunidos con gather_tiles).
 // Los bloques del sumidero y locales se leen de la caché bf16 (anillo si ring > 0, por posición si ring = 0).
 // Los lejanos, de las teselas int8 de `stg` ([b][NKV][TILE_BYTES], copia del arena) o, si stg es nulo, de la caché
 // por posición. q_rot f32 [NQ][C][D]; out bf16 [C][NQ·D]. grid (ceil(C/64), NQ), block 128.
@@ -653,7 +721,7 @@ extern "C" __global__ void __launch_bounds__(128)
 attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int ld,
                 int ring, int sink, const uint8_t* __restrict__ stg, int F, const int* __restrict__ sel, int kt, int ntiles,
                 bf16* __restrict__ out, int stg_mode, int stg_base, int vb_lo, int vb_hi, int kp_lo, int kp_hi,
-                float* __restrict__ st, int ini, int fin, int sgn_u0) {
+                float* __restrict__ st, int ini, int fin, int sgn_u0, const uint8_t* __restrict__ kstg) {
     const int tile = blockIdx.x, h = blockIdx.y, g = h / G;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
     const int r0 = tile * PF_ROWS;
@@ -718,9 +786,8 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
             const int vbk = ib + (ltok >> 4), ti = ltok & 15;
             int pos = 0x7fffffff;
             int kind = 0;  // 0 nada, 1 caché bf16, 2 tesela del arena
-            int slot = 0, fb = 0;
+            int slot = 0, fb = 0, pb = 0;
             if (vbk < vb_end) {
-                int pb;
                 if (vbk < nsink) { pb = vbk; kind = 1; }
                 else if (vbk < nsink + nfar) {
                     fb = selt ? selt[vbk - nsink] : vbk - nsink;
@@ -741,29 +808,37 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
 #pragma unroll
                 for (int j = 0; j < D / 2; ++j) sV[d0 + j][ltok] = vs[j];
             } else if (kind == 2) {
-                const uint8_t* tl = stg_mode ? stg + (((size_t)g * ntiles + tile) * kt + (vbk - nsink)) * TILE_BYTES
-                                             : stg + ((size_t)(fb - stg_base) * NKV + g) * TILE_BYTES;
-                // tesela v3: descomprime la mitad [d0, d0+D/2) de la fila del token, des-rota (Walsh-Hadamard: las
-                // etapas h < D/2 en registros, la h = D/2 con la otra mitad vía shfl, que está en el lane vecino) y
-                // aplica los signos de la unidad. Todo el warp carga el mismo bloque: el shfl es uniforme.
-                const __half* tsc = reinterpret_cast<const __half*>(tl + TILE_SC);
-                const float nrm = rsqrtf((float)D);
+                const size_t li = stg_mode ? (((size_t)g * ntiles + tile) * kt + (vbk - nsink)) : 0;
+                const uint8_t* tl = stg_mode ? stg + li * TILE_BYTES : stg + ((size_t)(fb - stg_base) * NKV + g) * TILE_BYTES;
+                // estadísticas de K del grupo del bloque: compacta [g][tesela][kt]; por segmento, desde el grupo del
+                // primer bloque del segmento
+                const __half* kss = reinterpret_cast<const __half*>(
+                    stg_mode ? kstg + li * KST_BYTES
+                             : kstg + ((size_t)((pb >> 2) - ((nsink + stg_base) >> 2)) * NKV + g) * KST_BYTES);
+                // tesela v4: K int4 por canal (sin rotar) → mín + código·esc
+                {
+                    const uint8_t* row = tl + ti * KB4 + d0 / 2;
 #pragma unroll
-                for (int isv = 0; isv < 2; ++isv) {
+                    for (int e = 0; e < D / 2; e += 2) {
+                        const unsigned byte = row[e / 2];
+                        sK[ltok][d0 + e] = __float2bfloat16(__half2float(kss[d0 + e]) + (float)(byte & 15u) * __half2float(kss[D + d0 + e]));
+                        sK[ltok][d0 + e + 1] = __float2bfloat16(__half2float(kss[d0 + e + 1]) + (float)(byte >> 4) * __half2float(kss[D + d0 + e + 1]));
+                    }
+                }
+                // V: descomprime la mitad [d0, d0+D/2) de la fila del token, des-rota (Walsh-Hadamard: las etapas
+                // h < D/2 en registros, la h = D/2 con la otra mitad vía shfl, que está en el lane vecino) y aplica los
+                // signos de la unidad. Todo el warp carga el mismo bloque: el shfl es uniforme.
+                {
+                    const __half* tsc = reinterpret_cast<const __half*>(tl + TILE_SC);
+                    const float nrm = rsqrtf((float)D);
                     float r[D / 2];
-                    const float scale = __half2float(tsc[isv * 16 + ti]);
-                    if (isv) {
-                        const uint8_t* row = tl + TILE_V + ti * QB3;
+                    const float scale = __half2float(tsc[ti]);
+                    const uint8_t* row = tl + TILE_V + ti * QB3;
 #pragma unroll
-                        for (int gq = 0; gq < D / 16; ++gq) {
-                            const unsigned w = tq_word(row, d0 / 8 + gq);
+                    for (int gq = 0; gq < D / 16; ++gq) {
+                        const unsigned w = tq_word(row, d0 / 8 + gq);
 #pragma unroll
-                            for (int j = 0; j < 8; ++j) r[8 * gq + j] = tq_level(w >> (3 * j)) * scale;
-                        }
-                    } else {
-                        const int8_t* row = reinterpret_cast<const int8_t*>(tl) + ti * D + d0;
-#pragma unroll
-                        for (int e = 0; e < D / 2; ++e) r[e] = (float)row[e] * scale;
+                        for (int j = 0; j < 8; ++j) r[8 * gq + j] = tq_level(w >> (3 * j)) * scale;
                     }
 #pragma unroll
                     for (int hh = 1; hh < D / 2; hh <<= 1)
@@ -774,8 +849,7 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
                     for (int e = 0; e < D / 2; ++e) {
                         const float o = __shfl_xor_sync(0xffffffffu, r[e], 1);
                         const float y = (half == 0 ? r[e] + o : o - r[e]) * tq_sign(sgn_u0 + g, d0 + e) * nrm;
-                        if (isv) sV[d0 + e][ltok] = __float2bfloat16(y);
-                        else sK[ltok][d0 + e] = __float2bfloat16(y);
+                        sV[d0 + e][ltok] = __float2bfloat16(y);
                     }
                 }
             } else {
@@ -932,15 +1006,20 @@ extern "C" __global__ void dequant_q4(const unsigned* __restrict__ q, const __ha
 }
 
 // Reúne las teselas de los bloques elegidos por tesela de consultas (prefill disperso): stg [g][tesela][kt][TILE]
+// y kstg [g][tesela][kt][KST] (estadísticas de K del grupo de cada bloque)
 // ← arena (RAM mapeada) del bloque lejano sel[g][tesela][j]. grid (kt, teselas, NKV), block 128. La VRAM que
 // ocupa solo depende de kt y del trozo, no del contexto.
 extern "C" __global__ void __launch_bounds__(128)
 gather_tiles(const int* __restrict__ sel, int kt, int ntiles, const uint8_t* __restrict__ arena, int nu, int u0, int sinkb,
-             uint8_t* __restrict__ stg) {
+             uint8_t* __restrict__ stg, const uint8_t* __restrict__ kst, uint8_t* __restrict__ kstg) {
     const int j = blockIdx.x, tile = blockIdx.y, g = blockIdx.z;
     const size_t li = ((size_t)g * ntiles + tile) * kt + j;
     const int b = sel[li];
     const uint4* src = reinterpret_cast<const uint4*>(arena + ((size_t)(sinkb + b) * nu + u0 + g) * TILE_BYTES);
     uint4* dst = reinterpret_cast<uint4*>(stg + li * TILE_BYTES);
     for (int i = threadIdx.x; i < TILE_BYTES / 16; i += blockDim.x) dst[i] = src[i];
+    // estadísticas de K del grupo del bloque (una copia por tesela reunida)
+    const uint4* ks = reinterpret_cast<const uint4*>(kst + ((size_t)((sinkb + b) / 4) * nu + u0 + g) * KST_BYTES);
+    uint4* kd = reinterpret_cast<uint4*>(kstg + li * KST_BYTES);
+    for (int i = threadIdx.x; i < KST_BYTES / 16; i += blockDim.x) kd[i] = ks[i];
 }

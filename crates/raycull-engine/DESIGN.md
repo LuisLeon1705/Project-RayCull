@@ -15,8 +15,8 @@ Cada decisión remite a una medición de las fases anteriores (`results/`).
 - int4 (`py/quantize_q4.py`): asimétrico por grupos de 128, RTN. GEMV propio en el decode y descuantización a
   bf16 + cuBLAS en el prefill. Coste medido: +0,061 nats/token (perplejidad ×1,063).
 - El 7B con KV entero en VRAM solo cabe hasta ~40K tokens. Más allá, los dos niveles son obligatorios.
-- A 1M el arena del 7B ocupa 21,4 GiB de RAM con la tesela v2 (K int8, V int4). El driver solo deja fijar ~30 GB;
-  Llama-3.1-8B (8 cabezas KV) no cabría. Más allá de 253 952 tokens se aplica Dual Chunk Attention (`--dca`).
+- A 1M el arena del 7B ocupa 12,5 GiB de RAM con la tesela v4 (K int4 por canal, V 3 bits rotada; 21,4 GiB con la
+  v2 y 19,7 con la v3). El driver solo deja fijar ~30 GB: Llama-3.1-8B (32 capas × 8 cabezas KV) seguiría al límite (~30,5 GiB a 1M). Más allá de 253 952 tokens se aplica Dual Chunk Attention (`--dca`).
 
 ## 1. Política de atención por capa
 
@@ -71,7 +71,8 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
   con KV sintético.
 - **Sincronización GPU↔CPU:** solo zero-copy mapeado + sondeo (B2: 15–18 µs p50). Nunca memcpy + evento
   en la ruta crítica (B2: 64 µs p50 y ~300 µs p99 bajo WDDM).
-- **Nivel en RAM:** arena int8 pinned y mapeado, con tesela Kᵀ[64][16] | V[16][64] | escalas. La atención
+- **Nivel en RAM:** arena pinned y mapeado (tesela v4: K int4 por canal con estadísticas por grupo de 64 tokens,
+  V rotada a 3 bits; ver `kernels/step.cuh`). La atención
   AVX2 rinde ~16 GB/s sobre teselas aleatorias, con prefetch y páginas de 4 KB. Es la ruta crítica de E5:
   83 µs por capa a 256K y 281 µs a 512K.
 
@@ -116,6 +117,12 @@ promociones arena → ranuras calientes        ── GPU, stream lateral (tier_
   K en int8 rotada y V en 3 bits rotada: 180 B por token y unidad, con 5× menos KL que la v2 en el 7B. Medido: K a
   3–4 bits rompe el modelo. La caché caliente pasa a int8 rotada: 8K tokens por unidad caben a 1M. Batería
   multi-aguja preparada (`scripts/bateria_multiaguja.ps1`).
+- **Arena compacto (hecho, `results/arena_compacto.md`, `results/tesela_v4.md`):** tesela v4, con K en int4
+  asimétrico por canal (mín/escala f16 por grupo de 64 tokens, estilo KIVI) y V igual que en la v3. Son 122 B por
+  token y unidad: 12,5 GiB a 1M. KL +0,0002–0,0003 frente a la v3, aguja y multi-aguja iguales.
+  K se escribe por grupos completos: el prefill al acabar cada trozo y el decode al cerrar cada grupo, desde el
+  anillo. Batería multi-aguja con 16 agujas: 7/16 a 512K y 11/16 a 1M; los fallos son de presupuesto de selección
+  (16/16 a 128K con 512 bloques), no del modelo (`results/multiaguja_7b.md`).
 - **E6:** varios flujos (micro-lotes), amortizando la lectura de pesos.
 - **Q (paralelo, Python):** índice por token para las 24 capas y validación de calidad de `sparse-all`.
   Decide el preset por defecto.

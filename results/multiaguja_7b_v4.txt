@@ -1,0 +1,62 @@
+﻿== multiaguja 524288 (16 agujas) · 2026-11-27T17:35:39
+  prefill 65536/524288 tokens · 41 s · 1580 tok/s
+  prefill 131072/524288 tokens · 83 s · 1582 tok/s
+  prefill 196608/524288 tokens · 125 s · 1577 tok/s
+  prefill 262144/524288 tokens · 167 s · 1567 tok/s
+  prefill 327680/524288 tokens · 212 s · 1549 tok/s
+  prefill 393216/524288 tokens · 256 s · 1536 tok/s
+  prefill 458752/524288 tokens · 301 s · 1522 tok/s
+  prefill 524288/524288 tokens · 348 s · 1506 tok/s
+524288 tokens · 16 agujas · DCA sí · YaRN ×1 · ingesta 348.2 s (1506 tok/s) · RAM 6.24 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 6977914      · RECUPERADA
+  profundidad  23.0 % · esperado 8452319 · cifras 6128320      · fallo
+  profundidad  29.0 % · esperado 9795465 · cifras 9176459      · fallo
+  profundidad  35.0 % · esperado 6128320 · cifras 9176459      · fallo
+  profundidad  41.0 % · esperado 8194231 · cifras 8194231      · RECUPERADA
+  profundidad  47.0 % · esperado 3431877 · cifras 8194231      · fallo
+  profundidad  53.0 % · esperado 9054004 · cifras 9176459      · fallo
+  profundidad  59.0 % · esperado 9367285 · cifras 9182923      · fallo
+  profundidad  65.0 % · esperado 9176459 · cifras 9176459      · RECUPERADA
+  profundidad  71.0 % · esperado 9182923 · cifras 6417218      · fallo
+  profundidad  77.0 % · esperado 6417218 · cifras 5098169      · fallo
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 5098169      · fallo
+aciertos 7/16 · 47.9 tok/s en preguntas y respuestas · aciertos 82.4 % · fallos a CPU 90/capa · promovidos 90/capa · CPU 76 µs/capa (pedido+LRU 24, atención 45)
+== multiaguja 1048576 (16 agujas) · 2026-11-27T18:24:11 · tras reiniciar
+  prefill 65536/1048576 tokens · 38 s · 1745 tok/s
+  prefill 131072/1048576 tokens · 76 s · 1729 tok/s
+  prefill 196608/1048576 tokens · 115 s · 1716 tok/s
+  prefill 262144/1048576 tokens · 154 s · 1703 tok/s
+  prefill 327680/1048576 tokens · 195 s · 1682 tok/s
+  prefill 393216/1048576 tokens · 236 s · 1665 tok/s
+  prefill 458752/1048576 tokens · 278 s · 1650 tok/s
+  prefill 524288/1048576 tokens · 321 s · 1635 tok/s
+  prefill 589824/1048576 tokens · 364 s · 1618 tok/s
+  prefill 655360/1048576 tokens · 409 s · 1603 tok/s
+  prefill 720896/1048576 tokens · 454 s · 1590 tok/s
+  prefill 786432/1048576 tokens · 499 s · 1577 tok/s
+  prefill 851968/1048576 tokens · 544 s · 1565 tok/s
+  prefill 917504/1048576 tokens · 591 s · 1553 tok/s
+  prefill 983040/1048576 tokens · 637 s · 1542 tok/s
+  prefill 1048576/1048576 tokens · 685 s · 1532 tok/s
+1048576 tokens · 16 agujas · DCA sí · YaRN ×1 · ingesta 684.6 s (1532 tok/s) · RAM 12.47 GiB
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 8452319      · fallo
+  profundidad  23.0 % · esperado 8452319 · cifras 8452319      · RECUPERADA
+  profundidad  29.0 % · esperado 9795465 · cifras 9367285      · fallo
+  profundidad  35.0 % · esperado 6128320 · cifras 9176459      · fallo
+  profundidad  41.0 % · esperado 8194231 · cifras 8194231      · RECUPERADA
+  profundidad  47.0 % · esperado 3431877 · cifras 3431877      · RECUPERADA
+  profundidad  53.0 % · esperado 9054004 · cifras 4231894      · fallo
+  profundidad  59.0 % · esperado 9367285 · cifras 9367285      · RECUPERADA
+  profundidad  65.0 % · esperado 9176459 · cifras 9176459      · RECUPERADA
+  profundidad  71.0 % · esperado 9182923 · cifras 9182923      · RECUPERADA
+  profundidad  77.0 % · esperado 6417218 · cifras 4231894      · fallo
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 6484297      · RECUPERADA
+aciertos 11/16 · 47.2 tok/s en preguntas y respuestas · aciertos 78.4 % · fallos a CPU 110/capa · promovidos 110/capa · CPU 68 µs/capa (pedido+LRU 13, atención 50)

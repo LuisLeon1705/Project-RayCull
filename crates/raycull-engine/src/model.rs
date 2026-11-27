@@ -156,6 +156,7 @@ struct Kern {
     reduce_tier: Func,
     promote: Func,
     migrate: Func,
+    kgroup: Func,
     prefill_tc: Func,
     // pesos int4
     gemv_q4: Func,
@@ -448,6 +449,7 @@ impl Qwen2 {
             reduce_tier: m.func("attn_reduce_tier")?,
             promote: m.func("tier_promote")?,
             migrate: m.func("tier_migrate")?,
+            kgroup: m.func("kgroup_put")?,
             prefill_tc: m.func("attn_prefill_tc")?,
             gemv_q4: m.func("gemv_q4")?,
             dequant_q4: m.func("dequant_q4")?,

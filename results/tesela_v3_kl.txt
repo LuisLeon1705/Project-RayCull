@@ -1,0 +1,16 @@
+== text7b_20000_5 · A=vram:sparse B=tier:sparse · 128 bloques
+tier:sparse    prefill 11.43 s (1749 tok/s, lejano atendido 35.4 %) aciertos 91.3 % · fallos a CPU 45/capa · promovidos 45/capa · CPU 41 µs/capa (pedido+LRU 13, atención 21)
+20000 tokens de prompt · argmax igual en 253/256 pasos (continuación forzada) · |Δlogit| máx 0.981 (en el top-1: 0.563)
+KL(A‖B) media 0.00061 nats · ΔNLL del token de referencia (B − A) +0.0064 nats/token
+== text7b_20000_5 · A=vram:fp32:full B=tier:sparse · 128 bloques
+tier:sparse    prefill 11.36 s (1761 tok/s, lejano atendido 35.4 %) aciertos 91.2 % · fallos a CPU 45/capa · promovidos 45/capa · CPU 41 µs/capa (pedido+LRU 12, atención 22)
+20000 tokens de prompt · argmax igual en 250/256 pasos (continuación forzada) · |Δlogit| máx 3.934 (en el top-1: 1.522)
+KL(A‖B) media 0.00691 nats · ΔNLL del token de referencia (B − A) +0.0060 nats/token
+== text7b_20000_6 · A=vram:sparse B=tier:sparse · 128 bloques
+tier:sparse    prefill 11.39 s (1755 tok/s, lejano atendido 35.4 %) aciertos 89.7 % · fallos a CPU 53/capa · promovidos 53/capa · CPU 53 µs/capa (pedido+LRU 19, atención 27)
+20000 tokens de prompt · argmax igual en 250/256 pasos (continuación forzada) · |Δlogit| máx 1.480 (en el top-1: 0.642)
+KL(A‖B) media 0.00092 nats · ΔNLL del token de referencia (B − A) +0.0011 nats/token
+== text7b_20000_6 · A=vram:fp32:full B=tier:sparse · 128 bloques
+tier:sparse    prefill 11.45 s (1747 tok/s, lejano atendido 35.4 %) aciertos 89.6 % · fallos a CPU 53/capa · promovidos 53/capa · CPU 46 µs/capa (pedido+LRU 14, atención 25)
+20000 tokens de prompt · argmax igual en 237/256 pasos (continuación forzada) · |Δlogit| máx 2.692 (en el top-1: 1.550)
+KL(A‖B) media 0.01261 nats · ΔNLL del token de referencia (B − A) +0.0069 nats/token

@@ -1,5 +1,7 @@
 # ¿Cuánto puede encoger el arena? K y V a 3–4 bits, emulado en el modelo entero
 
+**Implementado:** K int4 por canal g64 · V LM3 rotada como tesela v4 del motor (`tesela_v4.md`).
+
 Qwen2.5-7B-Instruct-1M (int4). Herramientas:
 - `py/tq_probe2.py`: KL de la atención por capa, con solo K cuantizada.
 - `py/tq_emulate.py`: modelo entero en PyTorch. Hace el prefill exacto de 20K tokens, cuantiza en la caché todo

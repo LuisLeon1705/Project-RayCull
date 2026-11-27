@@ -14,7 +14,7 @@
 //! - Dual Chunk Attention (si está activa): cada región (mismo trozo / anterior / anteriores) se atiende con su
 //!   variante de q, en llamadas que acumulan el mismo estado.
 use super::*;
-use crate::tier::{tile_bytes, RING};
+use crate::tier::{kst_bytes, tile_bytes, KGRP, RING};
 
 /// Bloques lejanos por segmento en el prefill denso con dos niveles (64K tokens; RAYCULL_SEG lo cambia en pruebas).
 fn seg_blocks() -> usize {
@@ -46,6 +46,10 @@ pub(super) struct PrefillBufs {
     seg: Vec<DevBuf>,      // 2 × [SEG][NKV][TILE]: segmentos del lejano (denso con dos niveles)
     cstg: Option<DevBuf>,  // [NKV][teselas][ktmax][TILE]: bloques elegidos reunidos (disperso con dos niveles)
     tiles: Option<DevBuf>, // teselas del trozo [cmax/16][NKV][TILE], se copian al arena por capa
+    // estadísticas de K (tesela v4) que acompañan a seg / cstg / tiles: [grupo][NKV][KST] y [NKV][teselas][ktmax][KST]
+    kseg: Vec<DevBuf>,
+    kcstg: Option<DevBuf>,
+    ktiles: Option<DevBuf>,
     st: DevBuf,            // estado online [cmax][NQ][D+2] entre llamadas
     zb: DevBuf,            // [NKV][cmax][16]
     tsc: DevBuf,           // [NKV][teselas][nbmax]
@@ -57,6 +61,7 @@ pub(super) struct PrefillBufs {
     ev_free: [Event; 2],
     ev_chunk: Event,
     f_gather: Func,
+    f_kgroup: Func,
 }
 
 /// Estadísticas del último prefill.
@@ -85,8 +90,9 @@ impl Qwen2 {
         let ktmax = (if ptop > 0 { ptop } else { (nbmax as f64 * pkeep).ceil() as usize } + 2).min(nbmax.max(1));
         let tiles = self.cmax.div_ceil(64);
         let dm = self.dims;
-        let (nkv, tile) = (dm.nkv, tile_bytes(dm.d));
+        let (nkv, tile, kst) = (dm.nkv, tile_bytes(dm.d), kst_bytes(dm.d));
         let tiered = self.tier.is_some();
+        assert!(!tiered || self.cmax % KGRP == 0, "con dos niveles el trozo de prefill debe ser múltiplo de {KGRP}");
         if let Some(pf) = &self.pf {
             if pf.ktmax >= ktmax && pf.seg.is_empty() != tiered {
                 return Ok(());
@@ -99,6 +105,14 @@ impl Qwen2 {
             seg: if tiered { vec![gpu.alloc(seg_blocks() * nkv * tile)?, gpu.alloc(seg_blocks() * nkv * tile)?] } else { Vec::new() },
             cstg: if tiered { Some(gpu.alloc(nkv * tiles * ktmax * tile)?) } else { None },
             tiles: if tiered { Some(gpu.alloc(self.cmax.div_ceil(16) * nkv * tile)?) } else { None },
+            kseg: if tiered {
+                let n = (seg_blocks() / 4 + 2) * nkv * kst;
+                vec![gpu.alloc(n)?, gpu.alloc(n)?]
+            } else {
+                Vec::new()
+            },
+            kcstg: if tiered { Some(gpu.alloc(nkv * tiles * ktmax * kst)?) } else { None },
+            ktiles: if tiered { Some(gpu.alloc((self.cmax / KGRP + 1) * nkv * kst)?) } else { None },
             st: gpu.alloc(self.cmax * dm.nq * (dm.d + 2) * 4)?,
             zb: gpu.alloc(nkv * self.cmax * 16 * 4)?,
             tsc: gpu.alloc(nkv * tiles * nbmax * 4)?,
@@ -110,6 +124,7 @@ impl Qwen2 {
             ev_free: [Event::new(false)?, Event::new(false)?],
             ev_chunk: Event::new(false)?,
             f_gather: m.func("gather_tiles")?,
+            f_kgroup: m.func("kgroup_put")?,
         });
         Ok(())
     }
@@ -162,6 +177,11 @@ impl Qwen2 {
             let (nkv, tile) = (t.nkv, t.tile);
             let src = t.arena.ptr.add(((sinkb + b0) * t.nu + ti * nkv) * tile);
             memcpy2d_htod_async(pf.seg[buf].ptr, nkv * tile, src, t.nu * tile, nkv * tile, nb, &pf.copy)?;
+            // estadísticas de K de los grupos que tocan el segmento (desde el grupo de su primer bloque)
+            let kst = kst_bytes(t.d);
+            let (g0, g1) = ((sinkb + b0) / 4, (sinkb + b0 + nb - 1) / 4);
+            let ksrc = t.kst.ptr.add((g0 * t.nu + ti * nkv) * kst);
+            memcpy2d_htod_async(pf.kseg[buf].ptr, nkv * kst, ksrc, t.nu * kst, nkv * kst, g1 - g0 + 1, &pf.copy)?;
         }
         pf.ev_copied[buf].record(&pf.copy)
     }
@@ -246,10 +266,26 @@ impl Qwen2 {
                            null, ring, sink_i, arena, nu, u0, start_i, dca_l, dca_cs, qtemp, sgn_i])?;
             }
             if let (Some(ti), Some(t)) = (ti, &self.tier) {
+                // K de los grupos completos del trozo (el incompleto del final lo cierra el decode desde el anillo)
+                assert_eq!(start % KGRP, 0);
+                let ng = c / KGRP;
+                let kt_buf = pf.ktiles.as_ref().unwrap().ptr;
+                let kst = kst_bytes(d);
+                if ng > 0 {
+                    let (g0, nkv_i) = ((start / KGRP) as i32, nkv as i32);
+                    unsafe {
+                        launch(&pf.f_kgroup, (ng as u32, nkv as u32, 1), (d as u32, 1, 1), 0, s,
+                            kargs![ck, ld_i, sink_i, ring, g0, null, arena, nkv_i, 0i32, start_i, kt_buf, g0])?;
+                    }
+                }
                 let blocks = c.div_ceil(16);
                 unsafe {
                     let dst = t.arena.ptr.add(((start / 16) * t.nu + ti * nkv) * tile);
                     memcpy2d_dtoh_async(dst, t.nu * tile, arena, nkv * tile, nkv * tile, blocks, s)?;
+                    if ng > 0 {
+                        let kdst = t.kst.ptr.add(((start / KGRP) * t.nu + ti * nkv) * kst);
+                        memcpy2d_dtoh_async(kdst, t.nu * kst, kt_buf, nkv * kst, nkv * kst, ng, s)?;
+                    }
                 }
             }
             if let (Some(ix), Some(li)) = (&self.index, li) {
@@ -298,7 +334,7 @@ impl Qwen2 {
             }
             // fuente del lejano y lista de llamadas (rango de bloques × región)
             let mut calls: Vec<Call> = Vec::new();
-            let (mut stg_p, mut stg_mode) = (null, 0i32);
+            let (mut stg_p, mut stg_mode, mut kstg_p) = (null, 0i32, null);
             let f_k = if tiered || sel_layer { f as i32 } else { 0 };
             let all = (0i32, -1i32);
             let push = |vb: (i32, i32), seg: Option<usize>, calls: &mut Vec<Call>| {
@@ -313,9 +349,10 @@ impl Qwen2 {
                 let (kt_i, nt_i, nu_i, u0_i, sinkb) = (kt as i32, ntiles as i32, t.nu as i32, (ti.unwrap() * nkv) as i32, (e.sink / 16) as i32);
                 unsafe {
                     launch(&pf.f_gather, (kt as u32, ntiles as u32, nkv as u32), (128, 1, 1), 0, s,
-                        kargs![sel_p, kt_i, nt_i, t.arena.dptr, nu_i, u0_i, sinkb, cstg.ptr])?;
+                        kargs![sel_p, kt_i, nt_i, t.arena.dptr, nu_i, u0_i, sinkb, cstg.ptr, t.kst.dptr, pf.kcstg.as_ref().unwrap().ptr])?;
                 }
                 stg_p = cstg.ptr;
+                kstg_p = pf.kcstg.as_ref().unwrap().ptr;
                 stg_mode = 1;
                 push(all, None, &mut calls);
             } else if tiered && far {
@@ -333,7 +370,7 @@ impl Qwen2 {
             let (kt_i, nt_i) = (kt as i32, ntiles as i32);
             let mut copied: Option<usize> = None;
             for (ci, call) in calls.iter().enumerate() {
-                let (mut stg_c, mut base) = (stg_p, 0i32);
+                let (mut stg_c, mut base, mut kstg_c) = (stg_p, 0i32, kstg_p);
                 if let Some(sgi) = call.seg {
                     if copied != Some(sgi) {
                         if let Some(prev) = copied {
@@ -345,6 +382,7 @@ impl Qwen2 {
                         copied = Some(sgi);
                     }
                     stg_c = pf.seg[sgi % 2].ptr;
+                    kstg_c = pf.kseg[sgi % 2].ptr;
                     base = (sgi * SEG) as i32;
                 }
                 let qv = self.qrot.at(call.qv * nq * c * d * 4);
@@ -353,7 +391,7 @@ impl Qwen2 {
                 unsafe {
                     launch(&self.k.prefill_tc, (ntiles as u32, nq as u32, 1), (128, 1, 1), 0, s,
                         kargs![qv, c_i, start_i, ck, cv, ld_i, ring, sink_i, stg_c, f_k, sel_p, kt_i, nt_i, self.attn_o.ptr,
-                               stg_mode, base, vb0, vb1, kp0, kp1, pf.st.ptr, ini, fin, sgn_i])?;
+                               stg_mode, base, vb0, vb1, kp0, kp1, pf.st.ptr, ini, fin, sgn_i, kstg_c])?;
                 }
             }
             if let Some(prev) = copied {

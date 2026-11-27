@@ -28,18 +28,25 @@ struct StepDyn {
 #define NKV 2
 #endif
 
-// Arena del nivel en RAM, tesela v3 (estilo TurboQuant): cada vector K/V de una unidad (capa × cabeza KV) se
-// rota y = H·diag(s)·x (Walsh-Hadamard normalizada, signos ±1 deterministas por unidad y dimensión) y cada
-// rotado se cuantiza: K en int8 simétrico (absmax/127) y V en códigos de 3 bits del cuantizador de Lloyd-Max para
-// N(0,1) con escala = RMS del vector. (Medido con claves reales del 7B: K a 3–4 bits da KL de atención de
-// 0,06–0,22 nats por capa, inutilizable; K int8 rotado, 0,0002. V a 3 bits rotado iguala al int4 sin rotar.)
-// La rotación conserva los productos punto: la CPU atiende en el espacio rotado (rota q una vez y des-rota la
-// salida una vez). Tesela (bloque absoluto, unidad) = K[16][HD] int8 | V[16][3·HD/8] (8 códigos por 3 bytes)
-// | escK[16] f16 | escV[16] f16  →  180 B por token y unidad con HD = 128.
+// Arena del nivel en RAM, tesela v4 (K por canal estilo KIVI, V estilo TurboQuant), por unidad (capa × cabeza KV):
+// - K (con RoPE, sin rotar) en códigos int4 asimétricos por canal: k_c ≈ mín_c + código·esc_c, con mín/esc en f16
+//   por canal y grupo de KGRP = 64 tokens, en una tabla aparte `kst` [grupo][unidad][mín HD | esc HD]. Medido en el
+//   7B (py/tq_emulate.py): KL 0,0021 frente a 0,0015 de la v3 (K int8 rotada); K rotada a 3–4 bits por token rompe
+//   el modelo (las capas 0 y 27 tienen canales enormes que la rotación reparte por todo el vector).
+// - V rotada y = H·diag(s)·x (Walsh-Hadamard normalizada, signos ±1 deterministas por unidad y dimensión) en códigos
+//   de 3 bits del cuantizador de Lloyd-Max para N(0,1) con escala = RMS del vector. La CPU acumula V en el espacio
+//   rotado y des-rota la salida una vez.
+// Tesela (bloque absoluto de 16 tokens, unidad) = K[16][HD/2] (2 códigos por byte, canal par en el nibble bajo)
+// | V[16][3·HD/8] (8 códigos por 3 bytes) | escV[16] f16  →  con la tabla de K, 122 B por token y unidad (HD = 128).
+// K se escribe por grupos completos (kgroup_put): el prefill al acabar cada trozo, el decode al cerrar cada grupo
+// de 64 (las filas salen del anillo de VRAM; un bloque solo se lee del arena fuera de la ventana local, ≥ 64).
+#define KGRP 64
 #define QB3 (3 * HD / 8)        // bytes por vector de V
-#define TILE_V (16 * HD)        // inicio de V en la tesela
-#define TILE_SC (16 * HD + 16 * QB3)  // inicio de las escalas (f16: K en [0,16), V en [16,32))
-#define TILE_BYTES (TILE_SC + 64)
+#define KB4 (HD / 2)            // bytes por vector de K
+#define TILE_V (16 * KB4)       // inicio de V en la tesela
+#define TILE_SC (TILE_V + 16 * QB3)  // inicio de las escalas de V (f16)
+#define TILE_BYTES (TILE_SC + 32)
+#define KST_BYTES (4 * HD)      // estadísticas de K de un grupo y una unidad: mín[HD] f16 | esc[HD] f16
 
 // Signo ±1 de la dimensión i de la unidad u (el mismo hash en la CPU: tier.rs::tq_sign).
 __device__ __forceinline__ float tq_sign(int u, int i) {
