@@ -428,10 +428,10 @@ attn_decode_blk(const float* __restrict__ q_rot, const bf16* __restrict__ ck, co
                 const StepDyn* __restrict__ dyn, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
                 int region, int dca_L, const int* __restrict__ bpos, int split_off, int split_stride,
                 const int8_t* __restrict__ hk8, const int8_t* __restrict__ hv8, const float* __restrict__ hks,
-                const float* __restrict__ hvs, int hrows, int hot_u) {
+                const float* __restrict__ hvs, int hrows, int hot_u, int kl) {
     const int g = blockIdx.y, t = dyn->pos;
     const bool pr = blist && dyn->pruned;
-    const int nbk = pr ? (nblk ? nblk[g] : dyn->K) : 0, local0 = pr ? dyn->local0 : 0;
+    const int nbk = pr ? (nblk ? nblk[g] : (kl > 0 ? min(kl, dyn->K) : dyn->K)) : 0, local0 = pr ? dyn->local0 : 0;
     const int ntok = pr ? sink + nbk * 16 + t - local0 + 1 : t + 1;
     const int tps = max((ntok + gridDim.x - 1) / gridDim.x, 64);
     const int* bl = blist ? blist + (size_t)g * bstride : nullptr;
@@ -516,10 +516,11 @@ extern "C" __global__ void step_finish(const int* __restrict__ amax, const StepD
 extern "C" __global__ void __launch_bounds__(1024)
 tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const int* __restrict__ blk2slot, int nbmax,
           const float* __restrict__ q_rot, float* __restrict__ req, int kmax, volatile int* __restrict__ req_flag,
-          int* __restrict__ hlist, int* __restrict__ nh, int nqv) {
+          int* __restrict__ hlist, int* __restrict__ nh, int nqv, int kl) {
     // pedido: [0] K, [1] t, [2] nº de variantes de q; q_rot [nqv][NQ][D]; selección [NKV][kmax]
     // hlist [NKV][kmax] ranuras calientes y, a continuación, hblk [NKV][kmax] sus bloques (para DCA)
-    const int K = dyn->pruned ? dyn->K : 0;
+    // kl > 0: presupuesto propio de la capa (≤ dyn->K)
+    const int K = dyn->pruned ? (kl > 0 ? min(kl, dyn->K) : dyn->K) : 0;
     int* reqi = reinterpret_cast<int*>(req);
     int* hblk = hlist + NKV * kmax;
     for (int i = threadIdx.x; i < nqv * NQ * D; i += blockDim.x) req[16 + i] = q_rot[i];

@@ -307,7 +307,7 @@ impl Qwen2 {
             if sel_layer {
                 let ix = self.index.as_ref().unwrap();
                 let u0i = li.unwrap() * nkv;
-                let ptop = self.ecfg.prefill_top_blocks;
+                let ptop = self.ecfg.pk_layer(l);
                 kt = (if ptop > 0 { ptop } else { (nb_far as f64 * pkeep).round() as usize }).clamp(1, nb_far.min(pf.ktmax));
                 kept.0 += kt as f64 / nb_far as f64;
                 kept.1 += 1;

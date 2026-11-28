@@ -300,9 +300,10 @@ __device__ __forceinline__ void bucket_body(const float* __restrict__ sc, int NB
 
 extern "C" __global__ void __launch_bounds__(1024)
 radix_topk_dyn(const float* __restrict__ sc, const StepDyn* __restrict__ dyn, int* __restrict__ out_idx, unsigned* __restrict__ out_thr,
-               int kmax) {
+               int kmax, int kl) {
     if (!dyn->pruned) return;
-    bucket_body(sc, dyn->nb, dyn->K, out_idx, out_thr, kmax);
+    // kl > 0: presupuesto propio de la capa (≤ el global dyn->K, que dimensiona los búferes)
+    bucket_body(sc, dyn->nb, kl > 0 ? min(kl, dyn->K) : dyn->K, out_idx, out_thr, kmax);
 }
 
 // Top-K exacto por filas (prefill disperso): fila r = sc[r·NB ..], salida out[r·kstride ..]. grid filas.

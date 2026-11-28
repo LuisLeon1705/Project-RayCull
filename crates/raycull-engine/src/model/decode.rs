@@ -53,6 +53,8 @@ impl Qwen2 {
             self.linear(&lw.wqkv, self.xn.ptr, self.qkv.ptr, 1, 0.0)?;
             let li = self.index.as_ref().and_then(|ix| ix.layers.iter().position(|&x| x == l));
             let ti = self.tier_layer[l];
+            // presupuesto propio de la capa (0 = el global de step_setup)
+            let kl_i = if e.top_blocks > 0 && !e.layer_top_blocks.is_empty() { e.k_layer(l) as i32 } else { 0i32 };
             // caché de la capa: completa [NKV][nmax] o dos niveles (anillo + caliente) [NKV][ld]
             let (ck, cv, ld, ring, arena, nu, u0) = match (ti, &self.tier) {
                 (Some(ti), Some(t)) => {
@@ -116,7 +118,7 @@ impl Qwen2 {
                         let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
                         launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
                             kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
-                        launch(&ix.f_radix_dyn, (nkv as u32, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i])?;
+                        launch(&ix.f_radix_dyn, (nkv as u32, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i, kl_i])?;
                     }
                 }
             }
@@ -128,7 +130,7 @@ impl Qwen2 {
                     unsafe {
                         launch(&self.k.tier_post, (1, 1, 1), (1024, 1, 1), 0, s,
                             kargs![ix.sel.ptr, dynp, t.blk2slot_ptr(ti), nbm, self.qrot.ptr, t.req_dptr(ti), kmax_i, t.req_flag_dptr(ti),
-                                   self.toks.ptr, self.ntok2.ptr, nqv])?;
+                                   self.toks.ptr, self.ntok2.ptr, nqv, kl_i])?;
                     }
                     // hblk (bloques de los aciertos) va detrás de hlist: posiciones para las regiones de DCA
                     (self.toks.ptr, self.ntok2.ptr, t.near as i32, self.toks.at(nkv * kmax * 4))
@@ -151,7 +153,7 @@ impl Qwen2 {
                 unsafe {
                     launch(&self.k.decode_blk, (spp as u32, nkv as u32, 1), (128, 1, 1), 0, s,
                         kargs![qv, ck, cv, ld_i, blist, kmax_i, nblk, badd, sink_i, ring, dynp, self.pm.ptr, self.pl.ptr, self.pacc.ptr,
-                               region, dca_l, bpos, soff, sstr, hk, hv, hks, hvs, hrows, hot_u])?;
+                               region, dca_l, bpos, soff, sstr, hk, hv, hks, hvs, hrows, hot_u, kl_i])?;
                 }
             }
             match (ti, &self.tier, pruned) {

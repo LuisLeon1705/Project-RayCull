@@ -128,6 +128,10 @@ pub struct EngineConfig {
     pub top_blocks: usize,
     /// Presupuesto fijo de bloques lejanos por tesela de 64 consultas en el prefill disperso (0 = fracción).
     pub prefill_top_blocks: usize,
+    /// Presupuestos por capa (vacío o 0 = el global). Con presupuestos por capa, `top_blocks` /
+    /// `prefill_top_blocks` deben ser el máximo (dimensionan los búferes); ver `set_layer_budget`.
+    pub layer_top_blocks: Vec<usize>,
+    pub layer_prefill_top_blocks: Vec<usize>,
     /// Dimensión y bits del índice por token.
     pub index_dim: usize,
     pub index_bits: usize,
@@ -142,6 +146,40 @@ impl EngineConfig {
     pub fn k_for(&self, nb: usize) -> usize {
         let k = if self.top_blocks > 0 { self.top_blocks } else { ((nb as f64 * self.keep).round() as usize).max(1) };
         k.min(nb)
+    }
+
+    /// Presupuesto de decode de la capa `l` (0 = fracción `keep`).
+    pub fn k_layer(&self, l: usize) -> usize {
+        self.layer_top_blocks.get(l).copied().filter(|&k| k > 0).unwrap_or(self.top_blocks)
+    }
+
+    /// Presupuesto de prefill disperso de la capa `l` (0 = fracción).
+    pub fn pk_layer(&self, l: usize) -> usize {
+        self.layer_prefill_top_blocks.get(l).copied().filter(|&k| k > 0).unwrap_or(self.prefill_top_blocks)
+    }
+
+    /// Fija `k` bloques en las capas `layers` (decode y/o prefill) y sube el global al máximo para los búferes.
+    pub fn set_layer_budget(&mut self, layers: std::ops::RangeInclusive<usize>, k: usize, prefill: bool) {
+        let n = self.layers.len();
+        let (glob, v) = if prefill {
+            (self.prefill_top_blocks, &mut self.layer_prefill_top_blocks)
+        } else {
+            (self.top_blocks, &mut self.layer_top_blocks)
+        };
+        if v.len() != n {
+            *v = vec![glob; n];
+        }
+        for l in layers {
+            if l < n {
+                v[l] = k;
+            }
+        }
+        let mx = v.iter().copied().max().unwrap_or(0);
+        if prefill {
+            self.prefill_top_blocks = self.prefill_top_blocks.max(mx);
+        } else {
+            self.top_blocks = self.top_blocks.max(mx);
+        }
     }
 
     /// Máximo de bloques elegidos por cabeza para una caché de `nmax` tokens (tamaño de los búferes de selección).
@@ -166,6 +204,8 @@ impl EngineConfig {
             keep: 0.05,
             top_blocks: 0,
             prefill_top_blocks: 0,
+            layer_top_blocks: Vec::new(),
+            layer_prefill_top_blocks: Vec::new(),
             index_dim: 16,
             index_bits: 4,
             hot_tokens: 32 * 1024,

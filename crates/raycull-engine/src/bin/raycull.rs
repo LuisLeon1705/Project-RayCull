@@ -22,10 +22,20 @@ fn default_model() -> PathBuf {
     PathBuf::from(home).join(".cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B/snapshots/060db6499f32faf8b98477b0a26969ef7d8b9987")
 }
 
-/// Presupuestos fijos de bloques (--top-blocks en el decode, --ptop-blocks en el prefill disperso).
+/// Presupuestos fijos de bloques (--top-blocks en el decode, --ptop-blocks en el prefill disperso) y por capa:
+/// --layer-blocks=8-22:256[,a-b:k…] (decode) y --layer-pblocks=… (prefill).
 fn apply_budget(args: &[String], e: &mut EngineConfig) {
     if let Some(v) = arg(args, "top-blocks").and_then(|v| v.parse().ok()) { e.top_blocks = v; }
     if let Some(v) = arg(args, "ptop-blocks").and_then(|v| v.parse().ok()) { e.prefill_top_blocks = v; }
+    for (key, prefill) in [("layer-blocks", false), ("layer-pblocks", true)] {
+        if let Some(spec) = arg(args, key) {
+            for part in spec.split(',') {
+                let (r, k) = part.split_once(':').expect("--layer-blocks=a-b:k");
+                let (a, b) = r.split_once('-').unwrap_or((r, r));
+                e.set_layer_budget(a.parse().unwrap()..=b.parse().unwrap(), k.parse().unwrap(), prefill);
+            }
+        }
+    }
 }
 
 /// Dual Chunk Attention: --dca=on|off|auto (auto: si el modelo lo declara y el contexto pasa de un trozo);
