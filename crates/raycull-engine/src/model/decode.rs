@@ -90,8 +90,8 @@ impl Qwen2 {
                 let u0 = li * nkv;
                 let (dphi, dpsi) = (dm.dphi(), dm.dpsi());
                 let (nd, nphi, npsi, zero_l) = (d as i32, dphi as i32, dpsi as i32, 0i64);
-                let (gd, gphi, gpsi, gw1k, gw1q, gw2) = (d as i64, dphi as i64, dpsi as i64, (dphi * 256) as i64, (dpsi * 256) as i64, (256 * 16) as i64);
-                let (codes_g, scales_g) = ((self.nmax * 8) as i64, self.nmax as i64);
+                let (gd, gphi, gpsi, gw1k, gw1q, gw2) = (d as i64, dphi as i64, dpsi as i64, (dphi * 256) as i64, (dpsi * 256) as i64, (256 * ix.di) as i64);
+                let (codes_g, scales_g) = ((self.nmax * ix.cb) as i64, self.nmax as i64);
                 let (no, yes) = (0i32, 1i32);
                 unsafe {
                     // código int4 del token nuevo (todas las cabezas KV): φ([k_t, k_{t-1}])
@@ -99,8 +99,8 @@ impl Qwen2 {
                         kargs![ix.kpre.ptr, gd, nd, carry, gd, nphi, ix.wp("phi_w1", u0, dphi * 256), gw1k, ix.wp("phi_b1", u0, 256),
                                ix.wp("k_mu", u0, dphi), ix.wp("k_sd", u0, dphi), gphi, ix.hid.ptr, dynp, no])?;
                     launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                        kargs![ix.hid.ptr, ix.wp("phi_w2", u0, 256 * 16), gw2, ix.wp("phi_b2", u0, 16), null,
-                               ix.codes.at(u0 * self.nmax * 8), codes_g, ix.scales.at(u0 * self.nmax * 2), scales_g, dynp, no])?;
+                        kargs![ix.hid.ptr, ix.wp("phi_w2", u0, 256 * ix.di), gw2, ix.wp("phi_b2", u0, ix.di), null,
+                               ix.codes.at(u0 * self.nmax * ix.cb), codes_g, ix.scales.at(u0 * self.nmax * 2), scales_g, dynp, no])?;
                 }
                 dtod_async(carry, ix.kpre.ptr, nkv * d * 4, s)?;
                 if pruned {
@@ -112,9 +112,9 @@ impl Qwen2 {
                             kargs![ix.qpre.ptr, gpsi, npsi, ix.qpre.ptr, zero_l, npsi, ix.wp("psi_w1", u0, dpsi * 256), gw1q,
                                    ix.wp("psi_b1", u0, 256), ix.wp("q_mu", u0, dpsi), ix.wp("q_sd", u0, dpsi), gpsi, ix.hid.ptr, dynp, yes])?;
                         launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                            kargs![ix.hid.ptr, ix.wp("psi_w2", u0, 256 * 16), gw2, ix.wp("psi_b2", u0, 16), ix.z.ptr,
+                            kargs![ix.hid.ptr, ix.wp("psi_w2", u0, 256 * ix.di), gw2, ix.wp("psi_b2", u0, ix.di), ix.z.ptr,
                                    null, zero_l, null, zero_l, dynp, yes])?;
-                        let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * 8);
+                        let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * ix.cb);
                         let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
                         launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
                             kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;

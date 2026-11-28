@@ -567,12 +567,84 @@ topk_gather_multi(const float* __restrict__ sc, int NB, int K, TopkState* __rest
 // Pesos por unidad (fp32): w1 [in][256], b1 [256], w2 [256][16], b2 [16], mu/sd [in].
 // =====================================================================================================
 #define HID 256
+// Dimensión del índice (se compila una variante por dimensión: 16 o 32). Códigos int4 de DIDX/2 bytes por token,
+// en palabras de 32 bits con 8 dimensiones cada una (dimensión d en el nibble d % 8 de la palabra d / 8).
+#ifndef DIDX
 #define DIDX 16
+#endif
+#define CB (DIDX / 2)      // bytes por código
+#define NW (DIDX / 8)      // palabras por código
+#define NSEG (256 / DIDX)  // segmentos de la segunda capa con 256 hilos
 #define NKVH NKV
 #define GQ (NQ / NKV)
 #define QB (16 * 64 / HD)  // filas por CTA en tok_query_batch (cabe en 48 KB de shared)
 
 __device__ __forceinline__ float gelu_erf(float a) { return 0.5f * a * (1.f + erff(a * 0.70710678118f)); }
+
+// Cuantiza c[DIDX] a int4 simétrico (absmax/7) y escribe el código del token en dst (CB bytes) y su escala.
+__device__ __forceinline__ void store_code(const float* c, uint8_t* dst, __half* scale) {
+    float am = 0.f;
+    for (int d = 0; d < DIDX; ++d) am = fmaxf(am, fabsf(c[d]));
+    const float sc = fmaxf(am, 1e-6f) / 7.f;
+    unsigned w[NW];
+#pragma unroll
+    for (int k = 0; k < NW; ++k) w[k] = 0;
+    for (int d = 0; d < DIDX; ++d) {
+        const int q = (int)fminf(fmaxf(rintf(c[d] / sc), -7.f), 7.f);
+        w[d >> 3] |= (unsigned)(q & 0xF) << (4 * (d & 7));
+    }
+#if DIDX == 16
+    *reinterpret_cast<uint2*>(dst) = make_uint2(w[0], w[1]);
+#else
+    *reinterpret_cast<uint4*>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
+#endif
+    *scale = __float2half(sc);
+}
+
+// Palabras del código de un token.
+__device__ __forceinline__ void load_code(const uint8_t* p, unsigned* w) {
+#if DIDX == 16
+    const uint2 v = __ldg(reinterpret_cast<const uint2*>(p));
+    w[0] = v.x; w[1] = v.y;
+#else
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
+    w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+#endif
+}
+
+// z (DIDX dims) → int8 simétrico empaquetado en el orden de los códigos int4: sq[2k] = dims pares de la palabra k,
+// sq[2k+1] = impares. Un warp; deja sq y la escala en shared.
+__device__ __forceinline__ void quant_zd(const float* z, int* sq, float* s_scale) {
+    if (threadIdx.x < 32) {
+        const float v = threadIdx.x < DIDX ? z[threadIdx.x] : 0.f;
+        float m = fabsf(v);
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float sc = fmaxf(m, 1e-12f) / 127.f;
+        __shared__ int qv[DIDX];
+        if (threadIdx.x < DIDX) qv[threadIdx.x] = __float2int_rn(v / sc);
+        __syncwarp();
+        if (threadIdx.x == 0) {
+            *s_scale = sc;
+#pragma unroll
+            for (int k = 0; k < NW; ++k) {
+                sq[2 * k] = pack4(qv[8 * k], qv[8 * k + 2], qv[8 * k + 4], qv[8 * k + 6]);
+                sq[2 * k + 1] = pack4(qv[8 * k + 1], qv[8 * k + 3], qv[8 * k + 5], qv[8 * k + 7]);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// z_q·c_t en enteros (dp4a sobre los nibbles con signo).
+__device__ __forceinline__ int dot_code(const unsigned* w, const int* zq) {
+    int a = 0;
+#pragma unroll
+    for (int k = 0; k < NW; ++k) {
+        a = __dp4a(s4lo(w[k]), zq[2 * k], a);
+        a = __dp4a(s4hi(w[k]), zq[2 * k + 1], a);
+    }
+    return a;
+}
 
 // Códigos int4 de los tokens [start, start+C) de una cabeza KV: x = [k_t, k_{t-1}] (pre-RoPE, normalizado).
 // kpre [C][NKV][64]; carry [NKV][64] = k_pre del token start-1. grid ceil(C/16), block 256.
@@ -613,27 +685,16 @@ tok_codes_i4(const float* __restrict__ kpre, const float* __restrict__ carry, in
         for (int t = 0; t < 16; ++t) hs[t][j] = gelu_erf(acc[t]);
     }
     __syncthreads();
-    {
-        const int t = threadIdx.x / DIDX, d = threadIdx.x % DIDX;
+    for (int idx = threadIdx.x; idx < 16 * DIDX; idx += blockDim.x) {
+        const int t = idx / DIDX, d = idx % DIDX;
         float c = b2[d];
         for (int j = 0; j < HID; ++j) c += hs[t][j] * w2[j * DIDX + d];
         cs[t][d] = c;
     }
     __syncthreads();
     if (threadIdx.x < nt) {
-        const int t = threadIdx.x;
-        float am = 0.f;
-        for (int d = 0; d < DIDX; ++d) am = fmaxf(am, fabsf(cs[t][d]));
-        const float sc = fmaxf(am, 1e-6f) / 7.f;
-        unsigned wx = 0, wy = 0;
-        for (int d = 0; d < DIDX; ++d) {
-            const int q = (int)fminf(fmaxf(rintf(cs[t][d] / sc), -7.f), 7.f);
-            if (d < 8) wx |= (unsigned)(q & 0xF) << (4 * d);
-            else wy |= (unsigned)(q & 0xF) << (4 * (d - 8));
-        }
-        const size_t pos = (size_t)start + r0 + t;
-        *reinterpret_cast<uint2*>(codes + pos * 8) = make_uint2(wx, wy);
-        scales[pos] = __float2half(sc);
+        const size_t pos = (size_t)start + r0 + threadIdx.x;
+        store_code(cs[threadIdx.x], codes + pos * CB, scales + pos);
     }
 }
 
@@ -661,19 +722,19 @@ tok_query(const float* __restrict__ qpre, const float* __restrict__ w1, const fl
     for (int i = 0; i < IN; ++i) a += xs[i] * W1[i * HID + j];
     hs[j] = gelu_erf(a);
     __syncthreads();
-    const int d = threadIdx.x % DIDX, seg = threadIdx.x / DIDX;  // 16 segmentos de 16 ocultas
+    const int d = threadIdx.x % DIDX, seg = threadIdx.x / DIDX;  // NSEG segmentos de HID/NSEG ocultas
     float p = 0.f;
-    for (int jj = seg * 16; jj < seg * 16 + 16; ++jj) p += hs[jj] * W2[jj * DIDX + d];
+    for (int jj = seg * (HID / NSEG); jj < (seg + 1) * (HID / NSEG); ++jj) p += hs[jj] * W2[jj * DIDX + d];
     part[threadIdx.x] = p;
     __syncthreads();
     if (threadIdx.x < DIDX) {
         float c = B2[threadIdx.x];
-        for (int s2 = 0; s2 < 16; ++s2) c += part[s2 * DIDX + threadIdx.x];
+        for (int s2 = 0; s2 < NSEG; ++s2) c += part[s2 * DIDX + threadIdx.x];
         z[g * DIDX + threadIdx.x] = c;
     }
 }
 
-// Puntuación int4 (dp4a) con stride `ld` (tokens) entre consultas: codes [Q][ld][8], scales [Q][ld], z [Q][16].
+// Puntuación int4 (dp4a) con stride `ld` (tokens) entre consultas: codes [Q][ld][CB], scales [Q][ld], z [Q][DIDX].
 extern "C" __global__ void __launch_bounds__(256)
 tok_scores_i4_ld(const uint8_t* __restrict__ codes, const __half* __restrict__ scales, const float* __restrict__ z,
                  int N, long long ld, float* __restrict__ out, const StepDyn* __restrict__ dyn) {
@@ -683,30 +744,24 @@ tok_scores_i4_ld(const uint8_t* __restrict__ codes, const __half* __restrict__ s
     }
     const int qi = blockIdx.y;
     const int NB = N / S;
-    __shared__ int sq[4];
+    __shared__ int sq[2 * NW];
     __shared__ float szs;
-    quant_z16(z + (size_t)qi * 16, sq, &szs, true);
+    quant_zd(z + (size_t)qi * DIDX, sq, &szs);
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= NB) return;
-    const int zx_lo = sq[0], zx_hi = sq[1], zy_lo = sq[2], zy_hi = sq[3];
+    int zq[2 * NW];
+#pragma unroll
+    for (int k = 0; k < 2 * NW; ++k) zq[k] = sq[k];
     const size_t t0 = (size_t)qi * ld + (size_t)b * S;
-    const uint4* c = reinterpret_cast<const uint4*>(codes + t0 * 8);
     __half sh[S];
     *reinterpret_cast<uint4*>(&sh[0]) = __ldg(reinterpret_cast<const uint4*>(scales + t0));
     *reinterpret_cast<uint4*>(&sh[8]) = __ldg(reinterpret_cast<const uint4*>(scales + t0 + 8));
     float best = -FLT_MAX;
 #pragma unroll
-    for (int p = 0; p < S / 2; ++p) {
-        const uint4 w = __ldg(c + p);
-        int a0 = __dp4a(s4lo(w.x), zx_lo, 0);
-        a0 = __dp4a(s4hi(w.x), zx_hi, a0);
-        a0 = __dp4a(s4lo(w.y), zy_lo, a0);
-        a0 = __dp4a(s4hi(w.y), zy_hi, a0);
-        int a1 = __dp4a(s4lo(w.z), zx_lo, 0);
-        a1 = __dp4a(s4hi(w.z), zx_hi, a1);
-        a1 = __dp4a(s4lo(w.w), zy_lo, a1);
-        a1 = __dp4a(s4hi(w.w), zy_hi, a1);
-        best = fmaxf(best, fmaxf((float)a0 * __half2float(sh[2 * p]), (float)a1 * __half2float(sh[2 * p + 1])));
+    for (int t = 0; t < S; ++t) {
+        unsigned w[NW];
+        load_code(codes + (t0 + t) * CB, w);
+        best = fmaxf(best, (float)dot_code(w, zq) * __half2float(sh[t]));
     }
     out[(size_t)qi * NB + b] = best * szs;
 }
@@ -760,29 +815,19 @@ tok_mlp2(const float* __restrict__ hid, const float* __restrict__ w2, long long 
     __syncthreads();
     const int d = threadIdx.x % DIDX, seg = threadIdx.x / DIDX;
     float p = 0.f;
-    for (int jj = seg * 16; jj < seg * 16 + 16; ++jj) p += hs[jj] * W2[jj * DIDX + d];
+    for (int jj = seg * (HID / NSEG); jj < (seg + 1) * (HID / NSEG); ++jj) p += hs[jj] * W2[jj * DIDX + d];
     part[threadIdx.x] = p;
     __syncthreads();
     if (threadIdx.x < DIDX) {
         float c = b2[g * DIDX + threadIdx.x];
-        for (int s2 = 0; s2 < 16; ++s2) c += part[s2 * DIDX + threadIdx.x];
+        for (int s2 = 0; s2 < NSEG; ++s2) c += part[s2 * DIDX + threadIdx.x];
         cs[threadIdx.x] = c;
         if (z) z[g * DIDX + threadIdx.x] = c;
     }
     __syncthreads();
     if (!z && threadIdx.x == 0) {
-        float am = 0.f;
-        for (int k = 0; k < DIDX; ++k) am = fmaxf(am, fabsf(cs[k]));
-        const float sc = fmaxf(am, 1e-6f) / 7.f;
-        unsigned wx = 0, wy = 0;
-        for (int k = 0; k < DIDX; ++k) {
-            const int q = (int)fminf(fmaxf(rintf(cs[k] / sc), -7.f), 7.f);
-            if (k < 8) wx |= (unsigned)(q & 0xF) << (4 * k);
-            else wy |= (unsigned)(q & 0xF) << (4 * (k - 8));
-        }
         const size_t pos = (size_t)dyn->pos;
-        *reinterpret_cast<uint2*>(codes + g * codes_g + pos * 8) = make_uint2(wx, wy);
-        scales[g * scales_g + pos] = __float2half(sc);
+        store_code(cs, codes + g * codes_g + pos * CB, scales + g * scales_g + pos);
     }
 }
 
@@ -820,47 +865,54 @@ tok_query_batch(const float* __restrict__ qpre, int C, const float* __restrict__
         for (int t = 0; t < QB; ++t) hs[t][j] = gelu_erf(acc[t]);
     }
     __syncthreads();
-    const int t = threadIdx.x / DIDX, d = threadIdx.x % DIDX;
-    if (t >= QB) return;
-    float c = b2[g * DIDX + d];
-    for (int j = 0; j < HID; ++j) c += hs[t][j] * W2[j * DIDX + d];
-    if (t < nt) z[((size_t)g * C + r0 + t) * DIDX + d] = c;
+    for (int idx = threadIdx.x; idx < QB * DIDX; idx += blockDim.x) {
+        const int t = idx / DIDX, d = idx % DIDX;
+        float c = b2[g * DIDX + d];
+        for (int j = 0; j < HID; ++j) c += hs[t][j] * W2[j * DIDX + d];
+        if (t < nt) z[((size_t)g * C + r0 + t) * DIDX + d] = c;
+    }
 }
 
 // Puntuación de los bloques lejanos para cada tesela de 64 consultas del trozo:
 // sc[g][tile][b] = max_{q ∈ tile} max_{t ∈ b} z_q·c_t (códigos int4 desde el sumidero, stride ld entre unidades).
 // Cada hilo desempaqueta los 16 códigos de su bloque una vez y recorre todas las consultas (z int8 en shared).
 // grid (ceil(nb/128), NKV), block 128.
-#define QMAXB 2048
+// QMAXB: consultas por trozo que caben en shared (z int8 empaquetado): 2048 con d = 16, 1024 con d = 32.
+#define QMAXB (DIDX == 32 ? 1024 : 2048)
 extern "C" __global__ void __launch_bounds__(128)
 tok_scores_tiles(const uint8_t* __restrict__ codes, const __half* __restrict__ scales, long long ld, const float* __restrict__ z,
                  int C, int nb, float* __restrict__ sc) {
     const int g = blockIdx.y;
-    __shared__ int zq[QMAXB][4];
+    __shared__ int zq[QMAXB][2 * NW];
     __shared__ float zs[QMAXB];
     for (int q = threadIdx.x; q < C; q += blockDim.x) {
         const float* zp = z + ((size_t)g * C + q) * DIDX;
         float am = 0.f;
         for (int d = 0; d < DIDX; ++d) am = fmaxf(am, fabsf(zp[d]));
         const float s = fmaxf(am, 1e-12f) / 127.f;
-        int w[4] = {0, 0, 0, 0};
+        int w[2 * NW];
+#pragma unroll
+        for (int k = 0; k < 2 * NW; ++k) w[k] = 0;
         for (int d = 0; d < DIDX; ++d) {  // mismo orden que los códigos int4: pares (lo) / impares (hi) por palabra
             const int v = (int)rintf(zp[d] / s);
             w[(d >> 3) * 2 + (d & 1)] |= (v & 0xFF) << (8 * ((d & 7) >> 1));
         }
-        zq[q][0] = w[0]; zq[q][1] = w[1]; zq[q][2] = w[2]; zq[q][3] = w[3];
+#pragma unroll
+        for (int k = 0; k < 2 * NW; ++k) zq[q][k] = w[k];
         zs[q] = s;
     }
     __syncthreads();
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nb) return;
     const size_t t0 = (size_t)g * ld + (size_t)b * S;
-    int cw[S][4];
+    int cw[S][2 * NW];
     float cs[S];
 #pragma unroll
     for (int t = 0; t < S; ++t) {
-        const uint2 w = *reinterpret_cast<const uint2*>(codes + (t0 + t) * 8);
-        cw[t][0] = s4lo(w.x); cw[t][1] = s4hi(w.x); cw[t][2] = s4lo(w.y); cw[t][3] = s4hi(w.y);
+        unsigned w[NW];
+        load_code(codes + (t0 + t) * CB, w);
+#pragma unroll
+        for (int k = 0; k < NW; ++k) { cw[t][2 * k] = s4lo(w[k]); cw[t][2 * k + 1] = s4hi(w[k]); }
         cs[t] = __half2float(scales[t0 + t]);
     }
     const int ntiles = (C + 63) / 64;
@@ -868,14 +920,15 @@ tok_scores_tiles(const uint8_t* __restrict__ codes, const __half* __restrict__ s
         float best = -FLT_MAX;
         const int q1 = min(C, tile * 64 + 64);
         for (int q = tile * 64; q < q1; ++q) {
-            const int z0 = zq[q][0], z1 = zq[q][1], z2 = zq[q][2], z3 = zq[q][3];
+            int zr[2 * NW];
+#pragma unroll
+            for (int k = 0; k < 2 * NW; ++k) zr[k] = zq[q][k];
             float bq = -FLT_MAX;
 #pragma unroll
             for (int t = 0; t < S; ++t) {
-                int a = __dp4a(cw[t][0], z0, 0);
-                a = __dp4a(cw[t][1], z1, a);
-                a = __dp4a(cw[t][2], z2, a);
-                a = __dp4a(cw[t][3], z3, a);
+                int a = 0;
+#pragma unroll
+                for (int k = 0; k < 2 * NW; ++k) a = __dp4a(cw[t][k], zr[k], a);
                 bq = fmaxf(bq, (float)a * cs[t]);
             }
             best = fmaxf(best, bq * zs[q]);

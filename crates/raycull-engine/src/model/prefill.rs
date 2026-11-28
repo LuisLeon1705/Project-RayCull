@@ -114,7 +114,7 @@ impl Qwen2 {
             kcstg: if tiered { Some(gpu.alloc(nkv * tiles * ktmax * kst)?) } else { None },
             ktiles: if tiered { Some(gpu.alloc((self.cmax / KGRP + 1) * nkv * kst)?) } else { None },
             st: gpu.alloc(self.cmax * dm.nq * (dm.d + 2) * 4)?,
-            zb: gpu.alloc(nkv * self.cmax * 16 * 4)?,
+            zb: gpu.alloc(nkv * self.cmax * self.index.as_ref().map(|ix| ix.di).unwrap_or(16) * 4)?,
             tsc: gpu.alloc(nkv * tiles * nbmax * 4)?,
             tsel: gpu.alloc(nkv * tiles * ktmax * 4)?,
             tthr: gpu.alloc(nkv * tiles * 4)?,
@@ -292,11 +292,11 @@ impl Qwen2 {
                 let carry = ix.carry.at(li * nkv * d * 4);
                 for g in 0..nkv {
                     let u = li * nkv + g;
-                    let (gi, codes, scales) = (g as i32, ix.codes.at(u * self.nmax * 8), ix.scales.at(u * self.nmax * 2));
+                    let (gi, codes, scales) = (g as i32, ix.codes.at(u * self.nmax * ix.cb), ix.scales.at(u * self.nmax * 2));
                     unsafe {
                         launch(&ix.f_codes, (c.div_ceil(16) as u32, 1, 1), (256, 1, 1), 0, s,
                             kargs![ix.kpre.ptr, carry, c_i, gi, start_i, ix.wp("phi_w1", u, dm.dphi() * 256), ix.wp("phi_b1", u, 256),
-                                   ix.wp("phi_w2", u, 256 * 16), ix.wp("phi_b2", u, 16), ix.wp("k_mu", u, dm.dphi()), ix.wp("k_sd", u, dm.dphi()),
+                                   ix.wp("phi_w2", u, 256 * ix.di), ix.wp("phi_b2", u, ix.di), ix.wp("k_mu", u, dm.dphi()), ix.wp("k_sd", u, dm.dphi()),
                                    codes, scales, null])?;
                     }
                 }
@@ -312,15 +312,15 @@ impl Qwen2 {
                 kept.0 += kt as f64 / nb_far as f64;
                 kept.1 += 1;
                 let dpsi = dm.dpsi();
-                let (gpsi, gw1q, gw2) = (dpsi as i64, (dpsi * 256) as i64, (256 * 16) as i64);
+                let (gpsi, gw1q, gw2) = (dpsi as i64, (dpsi * 256) as i64, (256 * ix.di) as i64);
                 let qb = 16 * 64 / d; // filas por CTA de tok_query_batch
                 let (nb_i, kt_i, ldn) = (nb_far as i32, kt as i32, self.nmax as i64);
                 unsafe {
                     launch(&ix.f_qbatch, (c.div_ceil(qb) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
                         kargs![ix.qpre.ptr, c_i, ix.wp("psi_w1", u0i, dpsi * 256), gw1q, ix.wp("psi_b1", u0i, 256),
-                               ix.wp("psi_w2", u0i, 256 * 16), gw2, ix.wp("psi_b2", u0i, 16), ix.wp("q_mu", u0i, dpsi), ix.wp("q_sd", u0i, dpsi),
+                               ix.wp("psi_w2", u0i, 256 * ix.di), gw2, ix.wp("psi_b2", u0i, ix.di), ix.wp("q_mu", u0i, dpsi), ix.wp("q_sd", u0i, dpsi),
                                gpsi, pf.zb.ptr])?;
-                    let codes0 = ix.codes.at((u0i * self.nmax + e.sink) * 8);
+                    let codes0 = ix.codes.at((u0i * self.nmax + e.sink) * ix.cb);
                     let scales0 = ix.scales.at((u0i * self.nmax + e.sink) * 2);
                     launch(&ix.f_tscore, (nb_far.div_ceil(128) as u32, nkv as u32, 1), (128, 1, 1), 0, s,
                         kargs![codes0, scales0, ldn, pf.zb.ptr, c_i, nb_i, pf.tsc.ptr])?;

@@ -164,19 +164,25 @@ struct Kern {
 }
 
 /// Índice por token en GPU (pesos exportados por `py/phase1.py export-tok`, formato raycull-tokidx-v1).
+/// Elementos máximos del búfer de descuantización del prefill (bf16): 136 Mi = 272 MB (gate+up del 7B de una vez).
+const DEQ_MAX: usize = 136 << 20;
+
 pub struct TokIndexGpu {
     pub layers: Vec<usize>,
     /// Geometría con la que se entrenó (head_dim, cabezas KV, G).
     pub d: usize,
     pub nkv: usize,
     pub g: usize,
+    /// Dimensión del índice (16 o 32) y bytes por código int4 (di/2).
+    pub di: usize,
+    pub cb: usize,
     w: std::collections::HashMap<String, DevBuf>,
-    codes: DevBuf,  // [Lidx][NKV][Nmax][8 B]
+    codes: DevBuf,  // [Lidx][NKV][Nmax][cb B]
     scales: DevBuf, // [Lidx][NKV][Nmax] f16
     carry: DevBuf,  // [Lidx][NKV][D] f32 (k pre-RoPE del token anterior al trozo)
     kpre: DevBuf,   // [cmax][NKV][D]
     qpre: DevBuf,   // [cmax][NQ][D] (decode: fila 0; prefill disperso: el trozo)
-    z: DevBuf,      // [NKV][16]
+    z: DevBuf,      // [NKV][di]
     bs: DevBuf,     // [NKV][Nmax/16]
     sel: DevBuf,    // [NKV][kmax]
     thr: DevBuf,
@@ -215,21 +221,25 @@ impl TokIndexGpu {
         let (pw, qw) = (shape("phi_w1")?, shape("psi_w1")?);
         let (units, d) = (pw[0], pw[1] / 2);
         let g = qw[1] / d;
+        let di = shape("phi_w2")?[2];
         let nkv = units / layers.len();
         let mut w = std::collections::HashMap::new();
         for n in ["phi_w1", "phi_b1", "phi_w2", "phi_b2", "psi_w1", "psi_b1", "psi_w2", "psi_b2", "k_mu", "k_sd", "q_mu", "q_sd"] {
             w.insert(n.to_string(), upload(gpu, bytes(&st, n)?)?);
         }
         let li = layers.len();
-        let (_, tok_cubin) = engine_cubins(d, g * nkv, nkv)?;
+        let tok_cubin = tokidx_cubin(d, g * nkv, nkv, di)?;
+        if di == 32 && cmax > 1024 {
+            return Err("el índice d=32 admite trozos de prefill de hasta 1024 tokens (--cmax)".into());
+        }
         let m = gpu.module(tok_cubin)?;
         Ok(Self {
-            codes: gpu.alloc(li * nkv * nmax * 8)?,
+            codes: gpu.alloc(li * nkv * nmax * (di / 2))?,
             scales: gpu.alloc(li * nkv * nmax * 2)?,
             carry: gpu.alloc(li * nkv * d * 4)?,
             kpre: gpu.alloc(cmax * nkv * d * 4)?,
             qpre: gpu.alloc(cmax.max(1) * g * nkv * d * 4)?,
-            z: gpu.alloc(nkv * 16 * 4)?,
+            z: gpu.alloc(nkv * di * 4)?,
             bs: gpu.alloc(nkv * (nmax / 16) * 4)?,
             sel: gpu.alloc(nkv * kmax * 4)?,
             thr: gpu.alloc(nkv * 4)?,
@@ -249,6 +259,8 @@ impl TokIndexGpu {
             d,
             nkv,
             g,
+            di,
+            cb: di / 2,
             w,
         })
     }
@@ -425,10 +437,12 @@ impl Qwen2 {
         if let Embed::Dev(b) = &embed {
             weight_bytes += b.bytes;
         }
-        let max_q4 = layers.iter().flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd]).chain(lm_head.iter())
+        // búfer bf16 de las GEMM int4 con varias filas (prefill): solo capas (el lm_head siempre va por GEMV de una
+        // fila) y como mucho DEQ_MAX elementos: las matrices mayores se descuantizan por franjas de filas
+        let max_q4 = layers.iter().flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd])
             .filter(|w| matches!(w.lin, Lin::Q4 { .. })).map(|w| w.n * w.k).max();
         let deq = match max_q4 {
-            Some(nk) if cmax > 1 => Some(gpu.alloc(nk * 2)?),
+            Some(nk) if cmax > 1 => Some(gpu.alloc(nk.min(DEQ_MAX) * 2)?),
             _ => None,
         };
         let m = gpu.module(model_cubin)?;
@@ -575,10 +589,21 @@ impl Qwen2 {
                     }
                 } else {
                     let deq = self.deq.as_ref().ok_or("sin búfer de descuantización")?;
-                    unsafe {
-                        launch(&self.k.dequant_q4, (2048, 1, 1), (256, 1, 1), 0, &self.stream, kargs![q.ptr, s.ptr, m.ptr, deq.ptr, n_i, k_i])?;
+                    // franjas de filas de W (columnas de y) que caben en el búfer; q [n][k/8] u32, s/m [n][k/128] f16
+                    let ns = (deq.bytes / 2 / w.k).min(w.n);
+                    let mut n0 = 0;
+                    while n0 < w.n {
+                        let nn = ns.min(w.n - n0);
+                        let nn_i = nn as i32;
+                        let (qp, sp, mp) = (q.at(n0 * w.k / 2), s.at(n0 * (w.k / 128) * 2), m.at(n0 * (w.k / 128) * 2));
+                        unsafe {
+                            launch(&self.k.dequant_q4, (2048, 1, 1), (256, 1, 1), 0, &self.stream, kargs![qp, sp, mp, deq.ptr, nn_i, k_i])?;
+                        }
+                        self.blas.gemm_bf16_ld(x, deq.ptr, y + (n0 * 4) as u64, rows, nn, w.k, w.n, beta)?;
+                        n0 += nn;
                     }
-                    self.blas.gemm_bf16(x, deq.ptr, y, rows, w.n, w.k, beta)
+                    let _ = n_i;
+                    Ok(())
                 }
             }
         }
@@ -674,11 +699,11 @@ impl Qwen2 {
                 let carry = ix.carry.at(li * nkv * d * 4);
                 for g in 0..nkv {
                     let u = li * nkv + g;
-                    let (gi, codes, scales) = (g as i32, ix.codes.at(u * self.nmax * 8), ix.scales.at(u * self.nmax * 2));
+                    let (gi, codes, scales) = (g as i32, ix.codes.at(u * self.nmax * ix.cb), ix.scales.at(u * self.nmax * 2));
                     unsafe {
                         launch(&ix.f_codes, (c.div_ceil(16) as u32, 1, 1), (256, 1, 1), 0, s,
                             kargs![ix.kpre.ptr, carry, c_i, gi, start_i, ix.wp("phi_w1", u, dm.dphi() * 256), ix.wp("phi_b1", u, 256),
-                                   ix.wp("phi_w2", u, 256 * 16), ix.wp("phi_b2", u, 16), ix.wp("k_mu", u, dm.dphi()), ix.wp("k_sd", u, dm.dphi()),
+                                   ix.wp("phi_w2", u, 256 * ix.di), ix.wp("phi_b2", u, ix.di), ix.wp("k_mu", u, dm.dphi()), ix.wp("k_sd", u, dm.dphi()),
                                    codes, scales, null])?;
                     }
                 }
@@ -713,9 +738,9 @@ impl Qwen2 {
                         let (nf_i, ld, nb_i, k_i) = (n_far as i32, self.nmax as i64, nb as i32, k as i32);
                         unsafe {
                             launch(&ix.f_query, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                                kargs![ix.qpre.ptr, ix.wp("psi_w1", u0, dm.dpsi() * 256), ix.wp("psi_b1", u0, 256), ix.wp("psi_w2", u0, 256 * 16),
-                                       ix.wp("psi_b2", u0, 16), ix.wp("q_mu", u0, dm.dpsi()), ix.wp("q_sd", u0, dm.dpsi()), st_w1, st_mu, ix.z.ptr, 0u64])?;
-                            let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * 8);
+                                kargs![ix.qpre.ptr, ix.wp("psi_w1", u0, dm.dpsi() * 256), ix.wp("psi_b1", u0, 256), ix.wp("psi_w2", u0, 256 * ix.di),
+                                       ix.wp("psi_b2", u0, ix.di), ix.wp("q_mu", u0, dm.dpsi()), ix.wp("q_sd", u0, dm.dpsi()), st_w1, st_mu, ix.z.ptr, 0u64])?;
+                            let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * ix.cb);
                             let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
                             launch(&ix.f_score, (nb.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
                                 kargs![codes0, scales0, ix.z.ptr, nf_i, ld, ix.bs.ptr, 0u64])?;

@@ -18,6 +18,18 @@ pub const MODEL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model.c
 /// Variantes para head_dim 128 (Qwen2.5-7B: 28 cabezas Q, 4 KV).
 pub const MODEL_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model_d128.cubin"));
 pub const TOKIDX_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128.cubin"));
+/// Índice de dimensión 32 para head_dim 128.
+pub const TOKIDX_CUBIN_D128_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128_i32.cubin"));
+
+/// Cubin del índice para una geometría y una dimensión del índice (16 o 32).
+pub fn tokidx_cubin(head_dim: usize, nq: usize, nkv: usize, didx: usize) -> Result<&'static [u8]> {
+    match (head_dim, nq, nkv, didx) {
+        (64, 14, 2, 16) => Ok(TOKIDX_CUBIN),
+        (128, 28, 4, 16) => Ok(TOKIDX_CUBIN_D128),
+        (128, 28, 4, 32) => Ok(TOKIDX_CUBIN_D128_I32),
+        g => Err(format!("índice sin kernels compilados (head_dim, Q, KV, d) = {g:?}; añádelo en build.rs").into()),
+    }
+}
 
 /// Cubins del modelo y del índice para una geometría (head_dim, cabezas Q, cabezas KV).
 pub fn engine_cubins(head_dim: usize, nq: usize, nkv: usize) -> Result<(&'static [u8], &'static [u8])> {
@@ -313,6 +325,12 @@ impl Blas {
     /// Y[rows, n] (fp32, fila mayor) = beta·Y + X[rows, k] (bf16) · W[n, k]^T (bf16, fila mayor, como en
     /// los checkpoints de HF). Con beta = 1 acumula sobre Y (suma residual gratis).
     pub fn gemm_bf16(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, beta: f32) -> Result<()> {
+        self.gemm_bf16_ld(x, w, y, rows, n, k, n, beta)
+    }
+
+    /// Como `gemm_bf16`, con `ldy` floats entre filas de y (para escribir una franja de columnas de una salida más ancha).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_ld(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, ldy: usize, beta: f32) -> Result<()> {
         let alpha = 1.0f32;
         let r = unsafe {
             blas::cublasGemmEx(
@@ -332,7 +350,7 @@ impl Blas {
                 &beta as *const f32 as *const c_void,
                 y as *mut c_void,
                 blas::cudaDataType::CUDA_R_32F,
-                n as i32,
+                ldy as i32,
                 blas::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 blas::cublasGemmAlgo_t::CUBLAS_GEMM_DFALT,
             )

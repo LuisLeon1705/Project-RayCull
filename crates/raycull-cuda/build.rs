@@ -30,6 +30,8 @@ fn main() {
     for k in ["model", "tokidx"] {
         jobs.push((k, format!("{k}_d128"), vec!["-DHD=128", "-DNQ=28", "-DNKV=4"]));
     }
+    // índice de dimensión 32 (7B)
+    jobs.push(("tokidx", "tokidx_d128_i32".into(), vec!["-DHD=128", "-DNQ=28", "-DNKV=4", "-DDIDX=32"]));
     for (k, name, defs) in jobs {
         let src = PathBuf::from("kernels").join(format!("{k}.cu"));
         println!("cargo:rerun-if-changed={}", src.display());
