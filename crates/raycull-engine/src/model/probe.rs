@@ -7,7 +7,7 @@
 //!   b) su puntuación exacta de atención `q_j · k_t / √D` usando las claves reales de la Tesela v4 en RAM
 //!      (o caché bf16 en VRAM) y la variante de consulta de Dual Chunk Attention correspondiente a su región.
 use super::*;
-use crate::tier::{kst_bytes, tile_bytes, RING};
+use crate::tier::{klo_bytes, kst_bytes, tile_bytes, RING};
 use half::f16;
 use std::ptr::{read_volatile, write_volatile};
 use std::time::{Duration, Instant};
@@ -84,6 +84,7 @@ fn dca_var(pos: usize, sink: usize, blk: usize, dca_l: usize) -> usize {
 }
 
 /// Calcula `max_{t ∈ bloque} (q_j · k_t / √D)` para cada cabeza Q `j ∈ 0..g` usando la Tesela v4 del arena en RAM.
+#[allow(clippy::too_many_arguments)]
 fn block_qk_v4(
     qrot: &[f32],
     nq: usize,
@@ -96,13 +97,16 @@ fn block_qk_v4(
     nu: usize,
     u: usize,
     ab: usize,
+    klo: Option<(&[u8], usize, usize)>,
     out_by_q: &mut [f32; PROBE_G_MAX],
 ) {
     let tile = tile_bytes(d);
     let kstb = kst_bytes(d);
+    let klob = klo_bytes(d);
     let kb4 = d / 2;
     let tp = (ab * nu + u) * tile;
     let kp = ((ab / 4) * nu + u) * kstb;
+    let lp = klo.map(|(buf, nu_k8, u_k8)| (buf, (ab * nu_k8 + u_k8) * klob));
     let sc = 1.0f32 / (d as f32).sqrt();
     let mut lo = [0f32; 128];
     let mut es = [0f32; 128];
@@ -128,10 +132,20 @@ fn block_qk_v4(
     for t in 0..16 {
         let row = tp + t * kb4;
         let mut codes = [0f32; 128];
-        for c in 0..kb4 {
-            let byte = arena[row + c];
-            codes[2 * c] = (byte & 0x0f) as f32;
-            codes[2 * c + 1] = (byte >> 4) as f32;
+        if let Some((lbuf, loff)) = lp {
+            let lrow = loff + t * kb4;
+            for c in 0..kb4 {
+                let hb = arena[row + c];
+                let lb = lbuf[lrow + c];
+                codes[2 * c] = ((((hb & 0x0f) as u32) << 4) | ((lb & 0x0f) as u32)) as f32;
+                codes[2 * c + 1] = ((((hb >> 4) as u32) << 4) | ((lb >> 4) as u32)) as f32;
+            }
+        } else {
+            for c in 0..kb4 {
+                let byte = arena[row + c];
+                codes[2 * c] = (byte & 0x0f) as f32;
+                codes[2 * c + 1] = (byte >> 4) as f32;
+            }
         }
         for j in 0..g {
             let mut acc = q_lo[j];
@@ -281,10 +295,11 @@ impl Qwen2 {
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            dynp, ring, sink_i, arena, nu, u0, 0i32, dca_l, dca_cs, 1.0f32, u0])?;
             }
-            if let Some(t) = &self.tier.as_ref().filter(|_| ti.is_some()) {
+            if let (Some(ti_l), Some(t)) = (ti, &self.tier) {
+                let (klo_p, nu_k8, u0_k8) = t.klo_args(ti_l);
                 unsafe {
                     launch(&self.k.kgroup, (1, nkv as u32, 1), (d as u32, 1, 1), 0, s,
-                        kargs![ck, ld_i, sink_i, ring, 0i32, dynp, arena, nu, u0, 0i32, t.kst.dptr, 0i32])?;
+                        kargs![ck, ld_i, sink_i, ring, 0i32, dynp, arena, nu, u0, 0i32, t.kst.dptr, 0i32, klo_p, nu_k8, u0_k8])?;
                 }
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
@@ -341,10 +356,14 @@ impl Qwen2 {
                             let eval_blk = |blk: usize, out: &mut [f32; PROBE_G_MAX]| -> Result<()> {
                                 let var = dca_var(pos, e.sink, blk, dca_lu);
                                 if let (Some(ti_l), Some(t)) = (ti, &self.tier) {
+                                    let klo_opt = match (t.k8_slot[ti_l], &t.arena_klo) {
+                                        (Some(k8i), Some(buf)) => Some((buf.as_slice::<u8>(), t.nu_k8, k8i * nkv + hv)),
+                                        _ => None,
+                                    };
                                     block_qk_v4(
                                         &qrot_h, nq, d, dm.g, hv, var,
                                         t.arena.as_slice::<u8>(), t.kst.as_slice::<u8>(),
-                                        t.nu, ti_l * nkv + hv, sinkb + blk, out,
+                                        t.nu, ti_l * nkv + hv, sinkb + blk, klo_opt, out,
                                     );
                                     Ok(())
                                 } else {
@@ -481,8 +500,10 @@ impl Qwen2 {
                     self.side.wait(&self.evs[l])?;
                     let (nu_i, u0_i, sinkb_i, hrows, nbm) = (t.nu as i32, (ti * nkv) as i32, (e.sink / 16) as i32, t.hrows as i32, t.nbmax as i32);
                     let (hk, hv, hks, hvs) = t.hot_ptrs(ti);
+                    let (klo_p, nu_k8, u0_k8) = t.klo_args(ti);
                     launch(&self.k.promote, ((nkv * t.cfg.promote_max).max(1) as u32, 1, 1), (256, 1, 1), 0, &self.side,
-                        kargs![t.promo_dptr(ti), t.arena.dptr, t.kst.dptr, nu_i, u0_i, sinkb_i, hk, hv, hks, hvs, hrows, t.blk2slot_ptr(ti), nbm])?;
+                        kargs![t.promo_dptr(ti), t.arena.dptr, t.kst.dptr, nu_i, u0_i, sinkb_i, hk, hv, hks, hvs, hrows, t.blk2slot_ptr(ti), nbm,
+                               klo_p, nu_k8, u0_k8])?;
                 },
                 _ => unsafe {
                     launch(&self.k.reduce, (nq as u32, 1, 1), (d as u32, 1, 1), 0, s,

@@ -131,6 +131,8 @@ pub struct EngineConfig {
     /// Presupuestos por capa (vacío o 0 = usar el presupuesto global / fracción `keep`). Ver `set_layer_budget`.
     pub layer_top_blocks: Vec<usize>,
     pub layer_prefill_top_blocks: Vec<usize>,
+    /// Capas con K en int8 por canal en el arena (`klo4`) y K bf16 sin rotar en caché caliente VRAM (vacío = todas v4).
+    pub k8_layers: Vec<bool>,
     /// Dimensión y bits del índice por token.
     pub index_dim: usize,
     pub index_bits: usize,
@@ -178,6 +180,24 @@ impl EngineConfig {
         }
     }
 
+    /// Indica si la capa `l` guarda K en int8 por canal en RAM (`klo4`) y K bf16 sin rotar en caché caliente.
+    pub fn is_k8(&self, l: usize) -> bool {
+        self.k8_layers.get(l).copied().unwrap_or(false)
+    }
+
+    /// Activa alta precisión de K (int8 en arena + bf16 en caché caliente) para las capas `layers`.
+    pub fn set_k8_layers(&mut self, layers: std::ops::RangeInclusive<usize>) {
+        let n = self.layers.len();
+        if self.k8_layers.len() != n {
+            self.k8_layers = vec![false; n];
+        }
+        for l in layers {
+            if l < n {
+                self.k8_layers[l] = true;
+            }
+        }
+    }
+
     /// Máximo de bloques elegidos por cabeza para una caché de `nmax` tokens (tamaño de los búferes de selección).
     pub fn kmax_for(&self, nmax: usize) -> usize {
         let nbmax = (nmax / 16).max(1);
@@ -221,6 +241,7 @@ impl EngineConfig {
             prefill_top_blocks: 0,
             layer_top_blocks: Vec::new(),
             layer_prefill_top_blocks: Vec::new(),
+            k8_layers: Vec::new(),
             index_dim: 16,
             index_bits: 4,
             hot_tokens: 32 * 1024,

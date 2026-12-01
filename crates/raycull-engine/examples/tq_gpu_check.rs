@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         launch(&fm, (n as u32, (2 * nkv) as u32, 1), (d as u32, 1, 1), 0, &s,
             kargs![ck.ptr, ck.ptr, nmax_i, n_i, ring.ptr, ring.ptr, ld_i, sink_i, ring_i, arena.dptr, nu_i, z])?;
         launch(&fk, ((n / KGRP) as u32, nkv as u32, 1), (d as u32, 1, 1), 0, &s,
-            kargs![ck.ptr, nmax_i, sink_i, z, z, 0u64, arena.dptr, nu_i, z, z, stats.dptr, z])?;
+            kargs![ck.ptr, nmax_i, sink_i, z, z, 0u64, arena.dptr, nu_i, z, z, stats.dptr, z, 0u64, z, z])?;
     }
     s.sync()?;
     let (a, st) = (arena.as_slice::<u8>(), stats.as_slice::<u8>());

@@ -77,11 +77,12 @@ impl Qwen2 {
                     kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            dynp, ring, sink_i, arena, nu, u0, 0i32, dca_l, dca_cs, 1.0f32, u0])?;
             }
-            if let Some(t) = &self.tier.as_ref().filter(|_| ti.is_some()) {
+            if let (Some(ti_l), Some(t)) = (ti, &self.tier) {
                 // K del grupo que cierra este paso (si pos+1 es múltiplo de 64), desde el anillo al arena
+                let (klo_p, nu_k8, u0_k8) = t.klo_args(ti_l);
                 unsafe {
                     launch(&self.k.kgroup, (1, nkv as u32, 1), (d as u32, 1, 1), 0, s,
-                        kargs![ck, ld_i, sink_i, ring, 0i32, dynp, arena, nu, u0, 0i32, t.kst.dptr, 0i32])?;
+                        kargs![ck, ld_i, sink_i, ring, 0i32, dynp, arena, nu, u0, 0i32, t.kst.dptr, 0i32, klo_p, nu_k8, u0_k8])?;
                 }
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
@@ -166,8 +167,10 @@ impl Qwen2 {
                     self.side.wait(&self.evs[l])?;
                     let (nu_i, u0_i, sinkb, hrows, nbm) = (t.nu as i32, (ti * nkv) as i32, (e.sink / 16) as i32, t.hrows as i32, t.nbmax as i32);
                     let (hk, hv, hks, hvs) = t.hot_ptrs(ti);
+                    let (klo_p, nu_k8, u0_k8) = t.klo_args(ti);
                     launch(&self.k.promote, ((nkv * t.cfg.promote_max).max(1) as u32, 1, 1), (256, 1, 1), 0, &self.side,
-                        kargs![t.promo_dptr(ti), t.arena.dptr, t.kst.dptr, nu_i, u0_i, sinkb, hk, hv, hks, hvs, hrows, t.blk2slot_ptr(ti), nbm])?;
+                        kargs![t.promo_dptr(ti), t.arena.dptr, t.kst.dptr, nu_i, u0_i, sinkb, hk, hv, hks, hvs, hrows, t.blk2slot_ptr(ti), nbm,
+                               klo_p, nu_k8, u0_k8])?;
                 },
                 _ => unsafe {
                     launch(&self.k.reduce, (nq as u32, 1, 1), (d as u32, 1, 1), 0, s,
@@ -296,8 +299,14 @@ impl Qwen2 {
         if self.cache_k.is_none() && nt < self.cfg.num_hidden_layers {
             return Err("sin caché completa todas las capas deben ser Memory con índice (preset sparse-all)".into());
         }
+        let mut k8_flags = Vec::with_capacity(nt);
+        for (l, ti) in tl.iter().enumerate() {
+            if ti.is_some() {
+                k8_flags.push(self.ecfg.is_k8(l));
+            }
+        }
         let dm = self.dims;
-        let mut t = Tier::new(gpu, nt, dm, self.ecfg.sink, self.nmax, ix.kmax, cfg, self.dca.map(|c| c.l).unwrap_or(0))?;
+        let mut t = Tier::new(gpu, nt, dm, self.ecfg.sink, self.nmax, ix.kmax, cfg, self.dca.map(|c| c.l).unwrap_or(0), &k8_flags)?;
         memset_async(t.blk2slot.ptr, 0xff, t.blk2slot.bytes, &self.stream)?;
         if let Some(n) = migrate {
             let (n_i, nmax_i, ld_i, sink_i, ring_i, nu_i) = (n as i32, self.nmax as i32, t.ld as i32, self.ecfg.sink as i32, RING as i32, t.nu as i32);
@@ -306,6 +315,7 @@ impl Qwen2 {
                     let (ck, cv) = self.layer_cache(l);
                     let (tk, tv) = t.kv_ptrs(ti);
                     let u0 = (ti * dm.nkv) as i32;
+                    let (klo_p, nu_k8, u0_k8) = t.klo_args(ti);
                     unsafe {
                         launch(&self.k.migrate, (n as u32, (2 * dm.nkv) as u32, 1), (dm.d as u32, 1, 1), 0, &self.stream,
                             kargs![ck, cv, nmax_i, n_i, tk, tv, ld_i, sink_i, ring_i, t.arena.dptr, nu_i, u0])?;
@@ -314,7 +324,8 @@ impl Qwen2 {
                         let ng = n / crate::tier::KGRP;
                         if ng > 0 {
                             launch(&self.k.kgroup, (ng as u32, dm.nkv as u32, 1), (dm.d as u32, 1, 1), 0, &self.stream,
-                                kargs![ck, nmax_i, sink_i, 0i32, 0i32, 0u64, t.arena.dptr, nu_i, u0, 0i32, t.kst.dptr, 0i32])?;
+                                kargs![ck, nmax_i, sink_i, 0i32, 0i32, 0u64, t.arena.dptr, nu_i, u0, 0i32, t.kst.dptr, 0i32,
+                                       klo_p, nu_k8, u0_k8])?;
                         }
                     }
                 }

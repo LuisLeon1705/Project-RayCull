@@ -42,7 +42,8 @@ static_assert(sizeof(StepDyn) == 64, "StepDyn debe ocupar exactamente 64 bytes")
 // de 64 (las filas salen del anillo de VRAM; un bloque solo se lee del arena fuera de la ventana local, ≥ 64).
 #define KGRP 64
 #define QB3 (3 * HD / 8)        // bytes por vector de V
-#define KB4 (HD / 2)            // bytes por vector de K
+#define KB4 (HD / 2)            // bytes por vector de K (4 bits altos en arena; 4 bajos opcionales en klo)
+#define KLO_BYTES (16 * KB4)    // bytes por tesela de los 4 bits bajos de K en capas K8
 #define TILE_V (16 * KB4)       // inicio de V en la tesela
 #define TILE_SC (TILE_V + 16 * QB3)  // inicio de las escalas de V (f16)
 #define TILE_BYTES (TILE_SC + 32)

@@ -36,6 +36,12 @@ fn apply_budget(args: &[String], e: &mut EngineConfig) {
             }
         }
     }
+    if let Some(spec) = arg(args, "k8-layers") {
+        for part in spec.split(',').filter(|s| !s.is_empty()) {
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            e.set_k8_layers(a.parse().unwrap()..=b.parse().unwrap());
+        }
+    }
 }
 
 /// Dual Chunk Attention: --dca=on|off|auto (auto: si el modelo lo declara y el contexto pasa de un trozo);
@@ -270,16 +276,28 @@ fn weight_bytes_for(m: &ModelConfig, dir: &Path) -> f64 {
     (l * per_layer + emb) * 2.0
 }
 
-/// Informe de RAM real: pinned (arena + kst + buzón) y, aparte, embedding en RAM normal si aplica.
+/// Informe de RAM real: pinned (arena + kst + klo opcional + buzón) y, aparte, embedding en RAM normal si aplica.
 fn ram_report(q: &Qwen2) -> String {
     let emb = q.embed_ram_bytes();
     let base = match &q.tier {
-        Some(t) => format!(
-            "{:.2} GiB pinned (arena {:.2} + kst {:.2})",
-            gib(t.pinned_bytes() as f64),
-            gib(t.arena.bytes as f64),
-            gib(t.kst.bytes as f64)
-        ),
+        Some(t) => {
+            if let Some(klo) = &t.arena_klo {
+                format!(
+                    "{:.2} GiB pinned (arena {:.2} + kst {:.2} + k8 {:.2})",
+                    gib(t.pinned_bytes() as f64),
+                    gib(t.arena.bytes as f64),
+                    gib(t.kst.bytes as f64),
+                    gib(klo.bytes as f64),
+                )
+            } else {
+                format!(
+                    "{:.2} GiB pinned (arena {:.2} + kst {:.2})",
+                    gib(t.pinned_bytes() as f64),
+                    gib(t.arena.bytes as f64),
+                    gib(t.kst.bytes as f64),
+                )
+            }
+        }
         None => "0.00 GiB pinned".into(),
     };
     if emb > 0 {

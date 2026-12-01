@@ -72,22 +72,26 @@ pub fn plan(m: &ModelConfig, c: &EngineConfig, weights_bytes: f64, ctx: usize, f
         vram: idx,
         ram: 0.0,
     });
-    // caché caliente en int8 rotada: K+V int8 [D] + escala f32 por fila y cabeza KV
-    let hot_bpt = 2.0 * heads * (d as f64 + 4.0);
-    // arena tesela v4 en RAM (arena + tabla kst): bytes_per_token(D) por token y unidad
+    // caché caliente en VRAM: K+V int8 rotado (capas v4) o K bf16 sin rotar + V int8 rotado (capas K8)
+    let nk8 = c.layers.iter().enumerate().filter(|&(l, &p)| p == LayerPolicy::Memory && c.is_k8(l)).count() as f64;
+    let nk4 = nm - nk8;
+    let hot_bpt_v4 = 2.0 * heads * (d as f64 + 4.0);
+    let hot_bpt_k8 = heads * (3.0 * d as f64 + 4.0); // K bf16 (2D) + V int8 (D) + escV f32 (4)
+    // arena tesela v4 en RAM (arena + tabla kst) + extensión K8 opcional (D/2 B/tok/unidad)
     let cold_bpt = heads * tier::bytes_per_token(d) as f64;
+    let klo_bpt = heads * (d as f64 / 2.0);
     if c.cold_tier {
         let hot = c.hot_tokens.min(ctx) as f64;
         let blk2slot = nm * heads * (ctx / c.block.max(1)) as f64 * 4.0 * f;
         items.push(Item {
-            name: "caché caliente int8 (VRAM)".into(),
-            vram: nm * hot * hot_bpt * f + blk2slot,
+            name: if nk8 > 0.0 { format!("caché caliente (int8 + {nk8:.0} capas K bf16, VRAM)") } else { "caché caliente int8 (VRAM)".into() },
+            vram: (nk4 * hot_bpt_v4 + nk8 * hot_bpt_k8) * hot * f + blk2slot,
             ram: 0.0,
         });
         items.push(Item {
-            name: "arena tesela v4 + kst (RAM pinned)".into(),
+            name: if nk8 > 0.0 { format!("arena tesela v4 + kst + {nk8:.0} capas K8 (RAM pinned)") } else { "arena tesela v4 + kst (RAM pinned)".into() },
             vram: 0.0,
-            ram: nm * n * cold_bpt * f,
+            ram: (nm * cold_bpt + nk8 * klo_bpt) * n * f,
         });
     } else {
         items.push(Item { name: "KV lejano en VRAM".into(), vram: nm * far * kv * f, ram: 0.0 });
@@ -100,16 +104,15 @@ pub fn plan(m: &ModelConfig, c: &EngineConfig, weights_bytes: f64, ctx: usize, f
     let attn_local = (nl + nm) * resident_local * kv * f;
     let attn_idx = idx;
     let nb = (far as usize) / c.block.max(1);
-    let sel_bpt = if c.cold_tier { hot_bpt } else { kv };
-    let mut sel_tokens = 0.0f64;
+    let mut attn_sel = 0.0f64;
     if nb > 0 {
         for (l, &pol) in c.layers.iter().enumerate() {
             if pol == LayerPolicy::Memory {
-                sel_tokens += (c.k_for_layer(l, nb) * c.block) as f64;
+                let bpt = if !c.cold_tier { kv } else if c.is_k8(l) { hot_bpt_k8 } else { hot_bpt_v4 };
+                attn_sel += (c.k_for_layer(l, nb) * c.block) as f64 * bpt * f;
             }
         }
     }
-    let attn_sel = sel_tokens * sel_bpt * f;
     let step_bytes = weights_bytes + attn_dense + attn_local + attn_idx + attn_sel;
     let us = |b: f64, gbps: f64| b / (gbps * 1e3);
     let mut step_us = us(weights_bytes + attn_dense + attn_local, hw::VRAM_GBPS)

@@ -851,9 +851,18 @@ impl Qwen2 {
             if let Some(t) = &self.tier {
                 let nh = (t.kv.bytes / 2) as u64;
                 launch(&fh, (4096, 1, 1), (256, 1, 1), 0, s, kargs![t.kv.ptr, nh, -1.0f32, 1.0f32, 5u32])?;
-                let (n8, ns) = (t.hot8.bytes as u64, (t.hsc.bytes / 4) as u64);
-                launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![t.hot8.ptr, n8, 6u32])?;
-                memset_async(t.hsc.ptr, 0, ns as usize * 4, s)?;
+                let n8v = t.hot8_v.bytes as u64;
+                launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![t.hot8_v.ptr, n8v, 6u32])?;
+                memset_async(t.hsc_v.ptr, 0, t.hsc_v.bytes, s)?;
+                if let (Some(hk8), Some(hsk)) = (&t.hot8_k, &t.hsc_k) {
+                    let n8k = hk8.bytes as u64;
+                    launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![hk8.ptr, n8k, 7u32])?;
+                    memset_async(hsk.ptr, 0, hsk.bytes, s)?;
+                }
+                if let Some(hk16) = &t.hot16_k {
+                    let n16 = (hk16.bytes / 2) as u64;
+                    launch(&fh, (4096, 1, 1), (256, 1, 1), 0, s, kargs![hk16.ptr, n16, -1.0f32, 1.0f32, 8u32])?;
+                }
             }
             if let Some(ix) = &self.index {
                 let nc = ix.codes.bytes as u64;

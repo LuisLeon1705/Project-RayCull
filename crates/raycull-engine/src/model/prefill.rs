@@ -14,7 +14,7 @@
 //! - Dual Chunk Attention (si está activa): cada región (mismo trozo / anterior / anteriores) se atiende con su
 //!   variante de q, en llamadas que acumulan el mismo estado.
 use super::*;
-use crate::tier::{kst_bytes, tile_bytes, KGRP, RING};
+use crate::tier::{klo_bytes, kst_bytes, tile_bytes, KGRP, RING};
 
 /// Bloques lejanos por segmento en el prefill denso con dos niveles (64K tokens; RAYCULL_SEG lo cambia en pruebas).
 fn seg_blocks() -> usize {
@@ -51,6 +51,10 @@ pub(super) struct PrefillBufs {
     kseg: Vec<DevBuf>,
     kcstg: Option<DevBuf>,
     ktiles: Option<DevBuf>,
+    // 4 bits bajos de K para capas K8 (solo si el nivel tiene alguna capa K8): [SEG|teselas·ktmax|cmax/16][NKV][KLO_BYTES]
+    kloseg: Vec<DevBuf>,
+    klocstg: Option<DevBuf>,
+    klotiles: Option<DevBuf>,
     st: Option<DevBuf>,    // estado online [cmax][NQ][D+2] entre llamadas (DCA o segmentos)
     zb: Option<DevBuf>,    // [NKV][cmax][di] (solo disperso)
     tsc: Option<DevBuf>,   // [NKV][teselas][nbmax] (solo disperso)
@@ -70,10 +74,13 @@ impl PrefillBufs {
         let opt = |b: &Option<DevBuf>| b.as_ref().map(|x| x.bytes).unwrap_or(0);
         self.seg.iter().map(|b| b.bytes).sum::<usize>()
             + self.kseg.iter().map(|b| b.bytes).sum::<usize>()
+            + self.kloseg.iter().map(|b| b.bytes).sum::<usize>()
             + opt(&self.cstg)
             + opt(&self.kcstg)
+            + opt(&self.klocstg)
             + opt(&self.tiles)
             + opt(&self.ktiles)
+            + opt(&self.klotiles)
             + opt(&self.st)
             + opt(&self.zb)
             + opt(&self.tsc)
@@ -107,8 +114,9 @@ impl Qwen2 {
         let ktmax = if sparse { self.ecfg.prefill_kmax_for(self.nmax, pkeep) } else { 0 };
         let tiles = self.cmax.div_ceil(64);
         let dm = self.dims;
-        let (nkv, tile, kst) = (dm.nkv, tile_bytes(dm.d), kst_bytes(dm.d));
+        let (nkv, tile, kst, klob) = (dm.nkv, tile_bytes(dm.d), kst_bytes(dm.d), klo_bytes(dm.d));
         let tiered = self.tier.is_some();
+        let has_k8 = self.tier.as_ref().map(|t| t.nk8 > 0).unwrap_or(false);
         let dense_tiered = tiered && !sparse;
         let sparse_tiered = tiered && sparse;
         let need_st = self.dca.is_some() || dense_tiered;
@@ -119,6 +127,7 @@ impl Qwen2 {
                 && pf.seg.is_empty() != dense_tiered
                 && pf.cstg.is_some() == sparse_tiered
                 && pf.tiles.is_some() == tiered
+                && pf.klotiles.is_some() == (tiered && has_k8)
                 && pf.st.is_some() == need_st
             {
                 return Ok(());
@@ -139,6 +148,14 @@ impl Qwen2 {
             },
             kcstg: if sparse_tiered { Some(gpu.alloc(nkv * tiles * ktmax * kst)?) } else { None },
             ktiles: if tiered { Some(gpu.alloc((self.cmax / KGRP + 1) * nkv * kst)?) } else { None },
+            kloseg: if dense_tiered && has_k8 {
+                let n = seg_blocks() * nkv * klob;
+                vec![gpu.alloc(n)?, gpu.alloc(n)?]
+            } else {
+                Vec::new()
+            },
+            klocstg: if sparse_tiered && has_k8 { Some(gpu.alloc(nkv * tiles * ktmax * klob)?) } else { None },
+            klotiles: if tiered && has_k8 { Some(gpu.alloc(self.cmax.div_ceil(16) * nkv * klob)?) } else { None },
             st: if need_st { Some(gpu.alloc(self.cmax * dm.nq * (dm.d + 2) * 4)?) } else { None },
             zb: if sparse { Some(gpu.alloc(nkv * self.cmax * di * 4)?) } else { None },
             tsc: if sparse { Some(gpu.alloc(nkv * tiles * nbmax * 4)?) } else { None },
@@ -232,6 +249,11 @@ impl Qwen2 {
             let (g0, g1) = ((sinkb + b0) / 4, (sinkb + b0 + nb - 1) / 4);
             let ksrc = t.kst.ptr.add((g0 * t.nu + ti * nkv) * kst);
             memcpy2d_htod_async(pf.kseg[buf].ptr, nkv * kst, ksrc, t.nu * kst, nkv * kst, g1 - g0 + 1, &pf.copy)?;
+            if let (Some(k8i), Some(aklo)) = (t.k8_slot[ti], &t.arena_klo) {
+                let klob = t.klo_tile;
+                let lsrc = aklo.ptr.add(((sinkb + b0) * t.nu_k8 + k8i * nkv) * klob);
+                memcpy2d_htod_async(pf.kloseg[buf].ptr, nkv * klob, lsrc, t.nu_k8 * klob, nkv * klob, nb, &pf.copy)?;
+            }
         }
         pf.ev_copied[buf].record(&pf.copy)
     }
@@ -337,11 +359,14 @@ impl Qwen2 {
                 let ng = c / KGRP;
                 let kt_buf = pf.ktiles.as_ref().unwrap().ptr;
                 let kst = kst_bytes(d);
+                let is_k8 = t.k8_slot[ti].is_some();
+                let klo_buf = if is_k8 { pf.klotiles.as_ref().unwrap().ptr } else { 0u64 };
                 if ng > 0 {
                     let (g0, nkv_i) = ((start / KGRP) as i32, nkv as i32);
+                    let nu_k8_t = if is_k8 { nkv_i } else { 0i32 };
                     unsafe {
                         launch(&self.k.kgroup, (ng as u32, nkv as u32, 1), (d as u32, 1, 1), 0, s,
-                            kargs![ck, ld_i, sink_i, ring, g0, null, arena, nkv_i, 0i32, start_i, kt_buf, g0])?;
+                            kargs![ck, ld_i, sink_i, ring, g0, null, arena, nkv_i, 0i32, start_i, kt_buf, g0, klo_buf, nu_k8_t, 0i32])?;
                     }
                 }
                 let blocks = c.div_ceil(16);
@@ -351,6 +376,11 @@ impl Qwen2 {
                     if ng > 0 {
                         let kdst = t.kst.ptr.add(((start / KGRP) * t.nu + ti * nkv) * kst);
                         memcpy2d_dtoh_async(kdst, t.nu * kst, kt_buf, nkv * kst, nkv * kst, ng, s)?;
+                        if let (Some(k8i), Some(aklo)) = (t.k8_slot[ti], &t.arena_klo) {
+                            let klob = t.klo_tile;
+                            let ldst = aklo.ptr.add(((start / 16) * t.nu_k8 + k8i * nkv) * klob);
+                            memcpy2d_dtoh_async(ldst, t.nu_k8 * klob, klo_buf, nkv * klob, nkv * klob, ng * (KGRP / 16), s)?;
+                        }
                     }
                 }
             }
@@ -404,7 +434,7 @@ impl Qwen2 {
             }
             // fuente del lejano y lista de llamadas (rango de bloques × región)
             let mut calls: Vec<Call> = Vec::new();
-            let (mut stg_p, mut stg_mode, mut kstg_p) = (null, 0i32, null);
+            let (mut stg_p, mut stg_mode, mut kstg_p, mut klostg_p) = (null, 0i32, null, null);
             let f_k = if tiered_l || sel_layer { f as i32 } else { 0 };
             let all = (0i32, -1i32);
             let push = |vb: (i32, i32), seg: Option<usize>, calls: &mut Vec<Call>| {
@@ -413,18 +443,26 @@ impl Qwen2 {
                 }
             };
             let mut nseg = 0usize;
+            let layer_is_k8 = match (ti, &self.tier) {
+                (Some(ti_l), Some(t)) => t.k8_slot[ti_l].is_some(),
+                _ => false,
+            };
             if tiered_l && far && sel_layer {
                 // disperso: se reúnen del arena solo los bloques elegidos
                 let t = self.tier.as_ref().unwrap();
                 let cstg = pf.cstg.as_ref().unwrap();
                 let kcstg = pf.kcstg.as_ref().unwrap();
                 let (kt_i, nt_i, nu_i, u0_i, sinkb) = (kt as i32, ntiles as i32, t.nu as i32, (ti.unwrap() * nkv) as i32, (e.sink / 16) as i32);
+                let (klo_p, nu_k8, u0_k8) = t.klo_args(ti.unwrap());
+                let klocstg_p = if layer_is_k8 { pf.klocstg.as_ref().unwrap().ptr } else { null };
                 unsafe {
                     launch(&self.k.gather, (kt as u32, ntiles as u32, nkv as u32), (128, 1, 1), 0, s,
-                        kargs![sel_p, kt_i, nt_i, t.arena.dptr, nu_i, u0_i, sinkb, cstg.ptr, t.kst.dptr, kcstg.ptr])?;
+                        kargs![sel_p, kt_i, nt_i, t.arena.dptr, nu_i, u0_i, sinkb, cstg.ptr, t.kst.dptr, kcstg.ptr,
+                               klo_p, nu_k8, u0_k8, klocstg_p])?;
                 }
                 stg_p = cstg.ptr;
                 kstg_p = kcstg.ptr;
+                klostg_p = klocstg_p;
                 stg_mode = 1;
                 push(all, None, &mut calls);
             } else if tiered_l && far {
@@ -448,7 +486,7 @@ impl Qwen2 {
             let st_p = pf.st.as_ref().map(|b| b.ptr).unwrap_or(null);
             let mut cur_seg: Option<usize> = None;
             for (ci, call) in calls.iter().enumerate() {
-                let (mut stg_c, mut base, mut kstg_c) = (stg_p, 0i32, kstg_p);
+                let (mut stg_c, mut base, mut kstg_c, mut klostg_c) = (stg_p, 0i32, kstg_p, klostg_p);
                 if let Some(sgi) = call.seg {
                     if cur_seg != Some(sgi) {
                         if let Some(prev) = cur_seg {
@@ -464,6 +502,7 @@ impl Qwen2 {
                     }
                     stg_c = pf.seg[sgi % 2].ptr;
                     kstg_c = pf.kseg[sgi % 2].ptr;
+                    klostg_c = if layer_is_k8 { pf.kloseg[sgi % 2].ptr } else { null };
                     base = (sgi * SEG) as i32;
                 }
                 let qv = self.qrot.at(call.qv * nq * c * d * 4);
@@ -472,7 +511,7 @@ impl Qwen2 {
                 unsafe {
                     launch(&self.k.prefill_tc, (ntiles as u32, nq as u32, 1), (128, 1, 1), 0, s,
                         kargs![qv, c_i, start_i, ck, cv, ld_i, ring, sink_i, stg_c, f_k, sel_p, kt_i, nt_i, self.attn_o.ptr,
-                               stg_mode, base, vb0, vb1, kp0, kp1, st_p, ini, fin, sgn_i, kstg_c])?;
+                               stg_mode, base, vb0, vb1, kp0, kp1, st_p, ini, fin, sgn_i, kstg_c, klostg_c])?;
                 }
             }
             if let Some(prev) = cur_seg {

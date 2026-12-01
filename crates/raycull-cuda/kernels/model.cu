@@ -119,7 +119,8 @@ __device__ __forceinline__ void arena_put_v(uint8_t* arena, int nu, int u, int p
 // grid (ng, NKV), block D (un hilo por canal).
 extern "C" __global__ void __launch_bounds__(128)
 kgroup_put(const bf16* __restrict__ ck, int ld, int sink, int ring, int g0, const StepDyn* __restrict__ dyn,
-           uint8_t* __restrict__ tiles, int nu, int u0, int tpos0, uint8_t* __restrict__ kst, int gpos0) {
+           uint8_t* __restrict__ tiles, int nu, int u0, int tpos0, uint8_t* __restrict__ kst, int gpos0,
+           uint8_t* __restrict__ klo, int nu_k8, int u0_k8) {
     if (dyn) {
         const int p1 = dyn->pos + 1;
         if (p1 % KGRP) return;
@@ -135,25 +136,39 @@ kgroup_put(const bf16* __restrict__ ck, int ld, int sink, int ring, int g0, cons
         lo = fminf(lo, x); hi = fmaxf(hi, x);
     }
     // estadísticas redondeadas a f16 antes de cuantizar (las mismas que usará el decodificador)
+    const float qdiv = klo ? 255.f : 15.f;
     const __half lo_h = __float2half(lo);
     const float lo_f = __half2float(lo_h);
-    const __half sc_h = __float2half(fmaxf(hi - lo_f, 1e-6f) / 15.f);
+    const __half sc_h = __float2half(fmaxf(hi - lo_f, 1e-6f) / qdiv);
     const float sc_f = fmaxf(__half2float(sc_h), 1e-8f);
     for (int r = 0; r < KGRP; ++r) {
         const int p = grp * KGRP + r;
         const float x = __bfloat162float(kb[(size_t)(ring ? ring_slot(p, sink, ring) : p) * D + c]);
-        cs[r][c] = (unsigned char)fminf(fmaxf(rintf((x - lo_f) / sc_f), 0.f), 15.f);
+        cs[r][c] = (unsigned char)fminf(fmaxf(rintf((x - lo_f) / sc_f), 0.f), qdiv);
     }
     __half* st = reinterpret_cast<__half*>(kst + ((size_t)(grp - gpos0) * nu + u0 + hv) * KST_BYTES);
     st[c] = lo_h;
     st[D + c] = sc_h;
     __syncthreads();
-    // KGRP filas × D/2 bytes: cada hilo escribe bytes de canales consecutivos
-    for (int i = c; i < KGRP * KB4; i += D) {
-        const int r = i / KB4, j = i % KB4;
-        const int p = grp * KGRP + r;
-        uint8_t* t = tiles + ((size_t)((p - tpos0) >> 4) * nu + u0 + hv) * TILE_BYTES;
-        t[(p & 15) * KB4 + j] = (uint8_t)(cs[r][2 * j] | (cs[r][2 * j + 1] << 4));
+    // KGRP filas × D/2 bytes: cada hilo escribe bytes de canales consecutivos (en K8: 4 bits altos en tiles, 4 bajos en klo)
+    if (klo) {
+        for (int i = c; i < KGRP * KB4; i += D) {
+            const int r = i / KB4, j = i % KB4;
+            const int p = grp * KGRP + r;
+            const int ab = (p - tpos0) >> 4;
+            const unsigned c0 = cs[r][2 * j], c1 = cs[r][2 * j + 1];
+            uint8_t* t = tiles + ((size_t)ab * nu + u0 + hv) * TILE_BYTES;
+            t[(p & 15) * KB4 + j] = (uint8_t)((c0 >> 4) | ((c1 >> 4) << 4));
+            uint8_t* kl = klo + ((size_t)ab * nu_k8 + u0_k8 + hv) * KLO_BYTES;
+            kl[(p & 15) * KB4 + j] = (uint8_t)((c0 & 15u) | ((c1 & 15u) << 4));
+        }
+    } else {
+        for (int i = c; i < KGRP * KB4; i += D) {
+            const int r = i / KB4, j = i % KB4;
+            const int p = grp * KGRP + r;
+            uint8_t* t = tiles + ((size_t)((p - tpos0) >> 4) * nu + u0 + hv) * TILE_BYTES;
+            t[(p & 15) * KB4 + j] = (uint8_t)(cs[r][2 * j] | (cs[r][2 * j + 1] << 4));
+        }
     }
 }
 
@@ -304,15 +319,20 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
                 x[e] = (lane & h) ? o - x[e] : x[e] + o;
             }
     };
+    const bool hot_k8 = hot && hks != nullptr;
     if (hot) {
         const float nrm = rsqrtf((float)D);
 #pragma unroll
         for (int j = 0; j < G; ++j) {
 #pragma unroll
-            for (int e = 0; e < PL; ++e) { qh[j][e] = qv[j][e] * tq_sign(hot_u + g, PL * lane + e); ah[j][e] = 0.f; }
-            fwht_lanes(qh[j]);
+            for (int e = 0; e < PL; ++e) ah[j][e] = 0.f;
+            if (hot_k8) {
 #pragma unroll
-            for (int e = 0; e < PL; ++e) qh[j][e] *= nrm;
+                for (int e = 0; e < PL; ++e) qh[j][e] = qv[j][e] * tq_sign(hot_u + g, PL * lane + e);
+                fwht_lanes(qh[j]);
+#pragma unroll
+                for (int e = 0; e < PL; ++e) qh[j][e] *= nrm;
+            }
         }
     }
     const int t0 = split * tok_per_split, t1 = min(ntok, t0 + tok_per_split);
@@ -325,13 +345,25 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
         if (t < 0) continue;  // token fuera de la región de este pase (uniforme en el warp)
         float kx[PL], vx[PL];
         const bool hrow = hot && t >= hot0;
-        if (hrow) {  // ranura de la caché caliente: int8 rotado, escala por fila
+        if (hrow) {  // ranura de la caché caliente: K int8 rotado (si hks != 0) o K bf16 sin rotar (si hks == 0); V int8 rotado
             const size_t r = (size_t)g * hrows + (t - hot0);
-            const int8_t* kr = hk8 + r * D + PL * lane;
             const int8_t* vr = hv8 + r * D + PL * lane;
-            const float ksc = hks[r], vsc = hvs[r];
+            const float vsc = hvs[r];
+            if (hot_k8) {
+                const int8_t* kr = hk8 + r * D + PL * lane;
+                const float ksc = hks[r];
 #pragma unroll
-            for (int e = 0; e < PL; ++e) { kx[e] = (float)kr[e] * ksc; vx[e] = (float)vr[e] * vsc; }
+                for (int e = 0; e < PL; ++e) { kx[e] = (float)kr[e] * ksc; vx[e] = (float)vr[e] * vsc; }
+            } else {
+                const bf16* kr = reinterpret_cast<const bf16*>(hk8) + r * D + PL * lane;
+#pragma unroll
+                for (int e = 0; e < PL; e += 2) {
+                    const float2 k2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kr + e));
+                    kx[e] = k2.x; kx[e + 1] = k2.y;
+                }
+#pragma unroll
+                for (int e = 0; e < PL; ++e) vx[e] = (float)vr[e] * vsc;
+            }
         } else {
 #pragma unroll
             for (int e = 0; e < PL; e += 2) {
@@ -345,7 +377,7 @@ __device__ __forceinline__ void decode_core(const float* __restrict__ q_rot, con
         for (int j = 0; j < G; ++j) {
             s[j] = 0.f;
 #pragma unroll
-            for (int e = 0; e < PL; ++e) s[j] += (hrow ? qh[j][e] : qv[j][e]) * kx[e];
+            for (int e = 0; e < PL; ++e) s[j] += ((hrow && hot_k8) ? qh[j][e] : qv[j][e]) * kx[e];
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1)
@@ -604,7 +636,8 @@ extern "C" __global__ void attn_reduce_tier(const float* __restrict__ pm, const 
 extern "C" __global__ void __launch_bounds__(256)
 tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, const uint8_t* __restrict__ kst, int nu, int u0,
              int sinkb, int8_t* __restrict__ hk8, int8_t* __restrict__ hv8, float* __restrict__ hks, float* __restrict__ hvs,
-             int hrows, int* __restrict__ blk2slot, int nbmax) {
+             int hrows, int* __restrict__ blk2slot, int nbmax,
+             const uint8_t* __restrict__ klo, int nu_k8, int u0_k8) {
     const int e = blockIdx.x;
     if (e >= promo[0]) return;
     const int4 ent = reinterpret_cast<const int4*>(promo)[1 + e];  // (g, b, s, old)
@@ -614,19 +647,28 @@ tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, c
     const uint4* stp = reinterpret_cast<const uint4*>(kst + ((size_t)(ab / 4) * nu + u0 + g) * KST_BYTES);
     __shared__ uint4 st[(TILE_BYTES + 15) / 16];
     __shared__ uint4 ss[KST_BYTES / 16];
+    __shared__ uint4 sklo[KLO_BYTES / 16];
     __shared__ float kb[16][D];
     __shared__ float vb[16][D];
     __shared__ float rk[16], rs[16];
     for (int i = threadIdx.x; i < TILE_BYTES / 16; i += blockDim.x) st[i] = tile[i];
     for (int i = threadIdx.x; i < KST_BYTES / 16; i += blockDim.x) ss[i] = stp[i];
+    if (klo) {
+        const uint4* kp = reinterpret_cast<const uint4*>(klo + ((size_t)ab * nu_k8 + u0_k8 + g) * KLO_BYTES);
+        for (int i = threadIdx.x; i < KLO_BYTES / 16; i += blockDim.x) sklo[i] = kp[i];
+    }
     __syncthreads();
     const uint8_t* qu = reinterpret_cast<const uint8_t*>(st);
+    const uint8_t* klp = reinterpret_cast<const uint8_t*>(sklo);
     const __half* sc = reinterpret_cast<const __half*>(qu + TILE_SC);
-    const __half* klo = reinterpret_cast<const __half*>(ss);
+    const __half* kst_h = reinterpret_cast<const __half*>(ss);
+    const bool kbf16 = (hks == nullptr);
     for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
         const int t = i / D, c = i % D;
-        const unsigned code = (qu[t * KB4 + c / 2] >> (4 * (c & 1))) & 15u;
-        kb[t][c] = (__half2float(klo[c]) + (float)code * __half2float(klo[D + c])) * tq_sign(u0 + g, c);
+        const unsigned hi = (qu[t * KB4 + c / 2] >> (4 * (c & 1))) & 15u;
+        const unsigned code = klo ? ((hi << 4) | ((klp[t * KB4 + c / 2] >> (4 * (c & 1))) & 15u)) : hi;
+        const float kv = __half2float(kst_h[c]) + (float)code * __half2float(kst_h[D + c]);
+        kb[t][c] = kbf16 ? kv : kv * tq_sign(u0 + g, c);
     }
     for (int gi = threadIdx.x; gi < 16 * (D / 8); gi += blockDim.x) {
         const int tt = gi / (D / 8), grp = gi % (D / 8);
@@ -636,35 +678,47 @@ tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, c
         for (int j = 0; j < 8; ++j) vb[tt][8 * grp + j] = tq_level(w >> (3 * j)) * scale;
     }
     __syncthreads();
-    // Walsh-Hadamard de las 16 filas de K (sin normalizar; la norma 1/√D va en la escala)
-    for (int h = 1; h < D; h <<= 1) {
-        for (int i = threadIdx.x; i < 16 * D / 2; i += blockDim.x) {
-            const int t = i / (D / 2), j = i % (D / 2);
-            const int i0 = (j / h) * 2 * h + j % h;
-            const float a = kb[t][i0], c2 = kb[t][i0 + h];
-            kb[t][i0] = a + c2;
-            kb[t][i0 + h] = a - c2;
+    // Walsh-Hadamard de las 16 filas de K solo si la caché caliente de K es int8 rotado (hks != nullptr)
+    if (!kbf16) {
+        for (int h = 1; h < D; h <<= 1) {
+            for (int i = threadIdx.x; i < 16 * D / 2; i += blockDim.x) {
+                const int t = i / (D / 2), j = i % (D / 2);
+                const int i0 = (j / h) * 2 * h + j % h;
+                const float a = kb[t][i0], c2 = kb[t][i0 + h];
+                kb[t][i0] = a + c2;
+                kb[t][i0 + h] = a - c2;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
     const size_t r0 = (size_t)g * hrows + s * 16;
     if (threadIdx.x < 32) {
         const int t = threadIdx.x & 15;
         const bool isk = threadIdx.x < 16;
-        float am = 0.f;
-        for (int c = 0; c < D; ++c) am = fmaxf(am, fabsf(isk ? kb[t][c] : vb[t][c]));
-        if (isk) {
+        if (isk && !kbf16) {
+            float am = 0.f;
+            for (int c = 0; c < D; ++c) am = fmaxf(am, fabsf(kb[t][c]));
             rk[t] = fmaxf(am, 1e-8f) / 127.f;
             hks[r0 + t] = rk[t] * rsqrtf((float)D);
-        } else {
+        } else if (!isk) {
+            float am = 0.f;
+            for (int c = 0; c < D; ++c) am = fmaxf(am, fabsf(vb[t][c]));
             rs[t] = fmaxf(am, 1e-8f) / 127.f;
             hvs[r0 + t] = rs[t];
         }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
-        hk8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(kb[i / D][i % D] / rk[i / D]), -127.f), 127.f);
-        hv8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(vb[i / D][i % D] / rs[i / D]), -127.f), 127.f);
+    if (kbf16) {
+        bf16* hk16 = reinterpret_cast<bf16*>(hk8);
+        for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
+            hk16[r0 * D + i] = __float2bfloat16(kb[i / D][i % D]);
+            hv8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(vb[i / D][i % D] / rs[i / D]), -127.f), 127.f);
+        }
+    } else {
+        for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
+            hk8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(kb[i / D][i % D] / rk[i / D]), -127.f), 127.f);
+            hv8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(vb[i / D][i % D] / rs[i / D]), -127.f), 127.f);
+        }
     }
     if (threadIdx.x == 0) {
         if (old >= 0) blk2slot[(size_t)g * nbmax + old] = -1;
@@ -717,7 +771,8 @@ extern "C" __global__ void __launch_bounds__(128)
 attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* __restrict__ ck, const bf16* __restrict__ cv, int ld,
                 int ring, int sink, const uint8_t* __restrict__ stg, int F, const int* __restrict__ sel, int kt, int ntiles,
                 bf16* __restrict__ out, int stg_mode, int stg_base, int vb_lo, int vb_hi, int kp_lo, int kp_hi,
-                float* __restrict__ st, int ini, int fin, int sgn_u0, const uint8_t* __restrict__ kstg) {
+                float* __restrict__ st, int ini, int fin, int sgn_u0, const uint8_t* __restrict__ kstg,
+                const uint8_t* __restrict__ klostg) {
     const int tile = blockIdx.x, h = blockIdx.y, g = h / G;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
     const int r0 = tile * PF_ROWS;
@@ -811,14 +866,20 @@ attn_prefill_tc(const float* __restrict__ q_rot, int C, int start, const bf16* _
                 const __half* kss = reinterpret_cast<const __half*>(
                     stg_mode ? kstg + li * KST_BYTES
                              : kstg + ((size_t)((pb >> 2) - ((nsink + stg_base) >> 2)) * NKV + g) * KST_BYTES);
-                // tesela v4: K int4 por canal (sin rotar) → mín + código·esc
+                // tesela v4: K int4 por canal (o int8 si klostg != nullptr) → mín + código·esc
                 {
                     const uint8_t* row = tl + ti * KB4 + d0 / 2;
+                    const uint8_t* lrow = klostg
+                        ? (stg_mode ? klostg + li * KLO_BYTES : klostg + ((size_t)(fb - stg_base) * NKV + g) * KLO_BYTES) + ti * KB4 + d0 / 2
+                        : nullptr;
 #pragma unroll
                     for (int e = 0; e < D / 2; e += 2) {
-                        const unsigned byte = row[e / 2];
-                        sK[ltok][d0 + e] = __float2bfloat16(__half2float(kss[d0 + e]) + (float)(byte & 15u) * __half2float(kss[D + d0 + e]));
-                        sK[ltok][d0 + e + 1] = __float2bfloat16(__half2float(kss[d0 + e + 1]) + (float)(byte >> 4) * __half2float(kss[D + d0 + e + 1]));
+                        const unsigned hb = row[e / 2];
+                        const unsigned lb = lrow ? lrow[e / 2] : 0u;
+                        const unsigned c0 = lrow ? (((hb & 15u) << 4) | (lb & 15u)) : (hb & 15u);
+                        const unsigned c1 = lrow ? (((hb >> 4) << 4) | (lb >> 4)) : (hb >> 4);
+                        sK[ltok][d0 + e] = __float2bfloat16(__half2float(kss[d0 + e]) + (float)c0 * __half2float(kss[D + d0 + e]));
+                        sK[ltok][d0 + e + 1] = __float2bfloat16(__half2float(kss[d0 + e + 1]) + (float)c1 * __half2float(kss[D + d0 + e + 1]));
                     }
                 }
                 // V: descomprime la mitad [d0, d0+D/2) de la fila del token, des-rota (Walsh-Hadamard: las etapas
@@ -1007,7 +1068,8 @@ extern "C" __global__ void dequant_q4(const unsigned* __restrict__ q, const __ha
 // ocupa solo depende de kt y del trozo, no del contexto.
 extern "C" __global__ void __launch_bounds__(128)
 gather_tiles(const int* __restrict__ sel, int kt, int ntiles, const uint8_t* __restrict__ arena, int nu, int u0, int sinkb,
-             uint8_t* __restrict__ stg, const uint8_t* __restrict__ kst, uint8_t* __restrict__ kstg) {
+             uint8_t* __restrict__ stg, const uint8_t* __restrict__ kst, uint8_t* __restrict__ kstg,
+             const uint8_t* __restrict__ klo, int nu_k8, int u0_k8, uint8_t* __restrict__ klocstg) {
     const int j = blockIdx.x, tile = blockIdx.y, g = blockIdx.z;
     const size_t li = ((size_t)g * ntiles + tile) * kt + j;
     const int b = sel[li];
@@ -1018,4 +1080,9 @@ gather_tiles(const int* __restrict__ sel, int kt, int ntiles, const uint8_t* __r
     const uint4* ks = reinterpret_cast<const uint4*>(kst + ((size_t)((sinkb + b) / 4) * nu + u0 + g) * KST_BYTES);
     uint4* kd = reinterpret_cast<uint4*>(kstg + li * KST_BYTES);
     for (int i = threadIdx.x; i < KST_BYTES / 16; i += blockDim.x) kd[i] = ks[i];
+    if (klo) {
+        const uint4* ls = reinterpret_cast<const uint4*>(klo + ((size_t)(sinkb + b) * nu_k8 + u0_k8 + g) * KLO_BYTES);
+        uint4* ld = reinterpret_cast<uint4*>(klocstg + li * KLO_BYTES);
+        for (int i = threadIdx.x; i < KLO_BYTES / 16; i += blockDim.x) ld[i] = ls[i];
+    }
 }

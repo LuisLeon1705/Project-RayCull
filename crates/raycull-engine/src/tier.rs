@@ -32,6 +32,10 @@ pub const KGRP: usize = 64;
 pub const fn kst_bytes(d: usize) -> usize {
     4 * d
 }
+/// Bytes por tesela de los 4 bits bajos de K en capas con alta precisión (`--k8-layers`): 16 × D/2.
+pub const fn klo_bytes(d: usize) -> usize {
+    8 * d
+}
 /// Bytes de arena por token y unidad (tesela + su parte de la tabla de K).
 pub const fn bytes_per_token(d: usize) -> usize {
     tile_bytes(d) / 16 + kst_bytes(d) / KGRP
@@ -159,13 +163,26 @@ pub struct Tier {
     pub kmax: usize,
     pub nblk_abs: usize,
     pub kv: DevBuf,       // anillo [nt][K|V][NKV][ld][D] bf16
-    /// Caché caliente en int8 [nt][K|V][NKV][hrows][D] con escala por fila [nt][K|V][NKV][hrows] f32.
-    pub hot8: DevBuf,
-    pub hsc: DevBuf,
+    /// Caché caliente de V en int8 rotado [nt][NKV][hrows][D] y escalas [nt][NKV][hrows] f32.
+    pub hot8_v: DevBuf,
+    pub hsc_v: DevBuf,
+    /// Caché caliente de K en int8 rotado para capas v4 [nt - nk8][NKV][hrows][D] y escalas [nt - nk8][NKV][hrows] f32.
+    pub hot8_k: Option<DevBuf>,
+    pub hsc_k: Option<DevBuf>,
+    /// Caché caliente de K en bf16 sin rotar para capas K8 [nk8][NKV][hrows][D] bf16.
+    pub hot16_k: Option<DevBuf>,
+    /// Mapeo por capa del nivel `ti`: `Some(k8_i)` si es capa K8 (índice en `hot16_k` y `arena_klo`), `None` si es v4 (`k4_slot[ti]`).
+    pub k8_slot: Vec<Option<usize>>,
+    k4_slot: Vec<Option<usize>>,
+    pub nk8: usize,
+    pub nu_k8: usize,
+    pub klo_tile: usize,
     pub hrows: usize,
     pub blk2slot: DevBuf, // [nt][NKV][nbmax] i32
     pub arena: HostBuf,   // [nblk_abs][nu] teselas
     pub kst: HostBuf,     // [grupos de 64][nu] estadísticas de K
+    /// 4 bits bajos de K por canal para las capas K8 (`[nblk_abs][nu_k8][KLO_BYTES]`, RAM pinned zero-copy).
+    pub arena_klo: Option<HostBuf>,
     pub req: HostBuf,
     pub resp: HostBuf,
     pub flags: HostBuf, // por capa: [32·ti] pedido, [32·ti + 16] respuesta (u32)
@@ -182,18 +199,33 @@ fn mapped(gpu: &Gpu, bytes: usize) -> Result<HostBuf> {
 }
 
 impl Tier {
-    pub fn new(gpu: &Gpu, nt: usize, dm: Dims, sink: usize, nmax: usize, kmax: usize, cfg: TierCfg, dca_l: usize) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(gpu: &Gpu, nt: usize, dm: Dims, sink: usize, nmax: usize, kmax: usize, cfg: TierCfg, dca_l: usize, k8_flags: &[bool]) -> Result<Self> {
         let nqv = if dca_l > 0 { 3 } else { 1 };
         let (d, nq, nkv) = (dm.d, dm.nq, dm.nkv);
         assert_eq!(dm.g, G);
         let tile = tile_bytes(d);
+        let klo_tile = klo_bytes(d);
         let slots = cfg.hot_tokens.div_ceil(16);
         let near = sink + RING;
-        let ld = near; // el búfer bf16 solo guarda el anillo; las ranuras calientes van en int8 aparte
+        let ld = near; // el búfer bf16 solo guarda el anillo; las ranuras calientes van aparte
         let hrows = slots * 16;
         let nbmax = nmax / 16;
         let nblk_abs = nmax.div_ceil(16);
         let nu = nkv * nt;
+        let mut k8_slot = vec![None; nt];
+        let mut k4_slot = vec![None; nt];
+        let (mut nk8, mut nk4) = (0usize, 0usize);
+        for ti in 0..nt {
+            if k8_flags.get(ti).copied().unwrap_or(false) {
+                k8_slot[ti] = Some(nk8);
+                nk8 += 1;
+            } else {
+                k4_slot[ti] = Some(nk4);
+                nk4 += 1;
+            }
+        }
+        let nu_k8 = nk8 * nkv;
         let resp_part = (nq * (2 + d)).next_multiple_of(64);
         let req_stride = ((REQ_HDR + nqv * nq * d + nkv * kmax) * 4).next_multiple_of(256);
         let resp_stride = ((resp_part + 4 + 4 * nkv * cfg.promote_max) * 4).next_multiple_of(256);
@@ -205,14 +237,34 @@ impl Tier {
         let kst = gpu
             .alloc_host(kst_bytes_all, HOST_PORTABLE | HOST_MAPPED)
             .map_err(|e| format!("estadísticas de K en RAM de {:.2} GiB: {e}", kst_bytes_all as f64 / (1u64 << 30) as f64))?;
+        let arena_klo = if nk8 > 0 {
+            let klo_all = nblk_abs * nu_k8 * klo_tile;
+            Some(gpu.alloc_host(klo_all, HOST_PORTABLE | HOST_MAPPED)
+                .map_err(|e| format!("extensión K8 en RAM de {:.2} GiB: {e}", klo_all as f64 / (1u64 << 30) as f64))?)
+        } else {
+            None
+        };
+        let per = nkv * hrows;
+        let hot8_k = if nk4 > 0 { Some(gpu.alloc(nk4 * per * d)?) } else { None };
+        let hsc_k = if nk4 > 0 { Some(gpu.alloc(nk4 * per * 4)?) } else { None };
+        let hot16_k = if nk8 > 0 { Some(gpu.alloc(nk8 * per * d * 2)?) } else { None };
         Ok(Self {
             kv: gpu.alloc(nt * 2 * nkv * ld * d * 2)?,
-            hot8: gpu.alloc(nt * 2 * nkv * hrows * d)?,
-            hsc: gpu.alloc(nt * 2 * nkv * hrows * 4)?,
+            hot8_v: gpu.alloc(nt * per * d)?,
+            hsc_v: gpu.alloc(nt * per * 4)?,
+            hot8_k,
+            hsc_k,
+            hot16_k,
+            k8_slot,
+            k4_slot,
+            nk8,
+            nu_k8,
+            klo_tile,
             hrows,
             blk2slot: gpu.alloc(nt * nkv * nbmax * 4)?,
             arena,
             kst,
+            arena_klo,
             req: mapped(gpu, nt * req_stride)?,
             resp: mapped(gpu, nt * resp_stride)?,
             flags: mapped(gpu, nt * 128)?,
@@ -242,19 +294,47 @@ impl Tier {
 
     /// Bytes de VRAM propios del nivel (anillo + caché caliente + blk2slot).
     pub fn vram_bytes(&self) -> usize {
-        self.kv.bytes + self.hot8.bytes + self.hsc.bytes + self.blk2slot.bytes
+        self.kv.bytes
+            + self.hot8_v.bytes
+            + self.hsc_v.bytes
+            + self.hot8_k.as_ref().map(|b| b.bytes).unwrap_or(0)
+            + self.hsc_k.as_ref().map(|b| b.bytes).unwrap_or(0)
+            + self.hot16_k.as_ref().map(|b| b.bytes).unwrap_or(0)
+            + self.blk2slot.bytes
     }
 
-    /// Bytes totales de RAM bloqueada (pinned) del nivel: arena + estadísticas K + buzón.
+    /// Bytes totales de RAM bloqueada (pinned) del nivel: arena + estadísticas K + extensión K8 + buzón.
     pub fn pinned_bytes(&self) -> usize {
-        self.arena.bytes + self.kst.bytes + self.req.bytes + self.resp.bytes + self.flags.bytes
+        self.arena.bytes
+            + self.kst.bytes
+            + self.arena_klo.as_ref().map(|b| b.bytes).unwrap_or(0)
+            + self.req.bytes
+            + self.resp.bytes
+            + self.flags.bytes
     }
 
-    /// Caché caliente int8 de la capa `ti`: (K, V, escalas K, escalas V).
+    /// Punteros de la caché caliente de la capa `ti`: `(K, V, escalas K o 0 si K bf16 sin rotar, escalas V)`.
     pub fn hot_ptrs(&self, ti: usize) -> (u64, u64, u64, u64) {
         let per = self.nkv * self.hrows;
-        (self.hot8.at(ti * 2 * per * self.d), self.hot8.at((ti * 2 + 1) * per * self.d),
-         self.hsc.at(ti * 2 * per * 4), self.hsc.at((ti * 2 + 1) * per * 4))
+        let hv = self.hot8_v.at(ti * per * self.d);
+        let hvs = self.hsc_v.at(ti * per * 4);
+        if let Some(k8i) = self.k8_slot[ti] {
+            let hk16 = self.hot16_k.as_ref().unwrap().at(k8i * per * self.d * 2);
+            (hk16, hv, 0u64, hvs)
+        } else {
+            let k4i = self.k4_slot[ti].unwrap();
+            let hk8 = self.hot8_k.as_ref().unwrap().at(k4i * per * self.d);
+            let hks = self.hsc_k.as_ref().unwrap().at(k4i * per * 4);
+            (hk8, hv, hks, hvs)
+        }
+    }
+
+    /// Parámetros de la extensión K8 (`klo_dptr, nu_k8, u0_k8`) para la capa `ti`, o `(0, 0, 0)` si es v4.
+    pub fn klo_args(&self, ti: usize) -> (u64, i32, i32) {
+        match (self.k8_slot[ti], &self.arena_klo) {
+            (Some(k8i), Some(buf)) => (buf.dptr, self.nu_k8 as i32, (k8i * self.nkv) as i32),
+            _ => (0u64, 0i32, 0i32),
+        }
     }
 
     /// (K, V) de la capa `ti` en VRAM; la cabeza g empieza en `g·ld` tokens.
@@ -342,6 +422,10 @@ impl Tier {
             threads: self.cfg.threads,
             arena: self.arena.ptr as usize,
             kst: self.kst.ptr as usize,
+            arena_klo: self.arena_klo.as_ref().map(|b| b.ptr as usize).unwrap_or(0),
+            nu_k8: self.nu_k8,
+            klo_tile: self.klo_tile,
+            k8_slot: self.k8_slot.clone(),
             req: self.req.ptr as usize,
             resp: self.resp.ptr as usize,
             flags: self.flags.ptr as usize,
@@ -406,6 +490,10 @@ struct WorkerCtx {
     threads: usize,
     arena: usize,
     kst: usize,
+    arena_klo: usize,
+    nu_k8: usize,
+    klo_tile: usize,
+    k8_slot: Vec<Option<usize>>,
     req: usize,
     resp: usize,
     flags: usize,
@@ -581,6 +669,8 @@ impl WorkerCtx {
             let st = SyncPtr(states.as_mut_ptr());
             let it = &items[..];
             let (arena, kst, nu, sinkb, nth) = (self.arena, self.kst, self.nu, self.sinkb, pool.n);
+            let (arena_klo, nu_k8, klo_tile) = (self.arena_klo, self.nu_k8, self.klo_tile);
+            let k8_u0 = self.k8_slot.get(ti).copied().flatten().map(|k8i| k8i * nkv);
             let kstb = kst_bytes(D);
             let (dca_l, sink) = (self.dca_l, self.sink);
             // variante de q del bloque: 0 mismo trozo, 1 trozo anterior, 2 anteriores
@@ -606,15 +696,28 @@ impl WorkerCtx {
                     let (g, blk) = it[i];
                     (kst + (((sinkb + blk as usize) / 4) * nu + ti * nkv + g as usize) * kstb) as *const u8
                 };
+                let klo_of = |i: usize| -> *const u8 {
+                    match k8_u0 {
+                        Some(u0_k8) if arena_klo != 0 => {
+                            let (g, blk) = it[i];
+                            (arena_klo + ((sinkb + blk as usize) * nu_k8 + u0_k8 + g as usize) * klo_tile) as *const u8
+                        }
+                        _ => std::ptr::null(),
+                    }
+                };
                 for i in a..b {
                     if i + 2 < b {
                         unsafe {
                             prefetch_tile(tile_of(i + 2), tile);
                             prefetch_tile(kst_of(i + 2), kstb);
+                            let kp = klo_of(i + 2);
+                            if !kp.is_null() {
+                                prefetch_tile(kp, klo_tile);
+                            }
                         }
                     }
                     let (g, blk) = (it[i].0 as usize, it[i].1);
-                    unsafe { attend_block(&qr[var(blk)][g], tile_of(i), kst_of(i), &mut s[g]) };
+                    unsafe { attend_block_klo(&qr[var(blk)][g], tile_of(i), kst_of(i), klo_of(i), &mut s[g]) };
                 }
             });
         }
@@ -736,6 +839,15 @@ unsafe fn decode_row<const D: usize>(p: *const u8, scale: f32, out: *mut f32) {
 /// (`kst_bytes(D)` bytes); requiere AVX2 + FMA + F16C. D múltiplo de 8, ≤ 128.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, kst: *const u8, st: &mut PState<D>) {
+    attend_block_klo(q, tile, kst, std::ptr::null(), st);
+}
+
+/// Variante de `attend_block` con soporte opcional de K en int8 por canal (`klo`: 4 bits bajos de K, o nulo para v4).
+///
+/// # Safety
+/// Mismos requisitos que `attend_block`; si `klo` no es nulo, debe apuntar a `klo_bytes(D)` bytes válidos.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn attend_block_klo<const D: usize>(q: &[[f32; D]; G], tile: *const u8, kst: *const u8, klo: *const u8, st: &mut PState<D>) {
     let (kb4, qb3) = (D / 2, 3 * D / 8);
     let v = tile.add(16 * kb4);
     // escalas de V y estadísticas de K, f16 → f32
@@ -760,13 +872,27 @@ pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, k
     let mut vf = Rows([[0f32; D]; 16]);
     let sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
     let m15 = _mm256_set1_epi32(15);
-    for t in 0..16 {
-        for c in 0..D / 8 {
-            let w = (tile.add(t * kb4 + 4 * c) as *const u32).read_unaligned();
-            let idx = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(w as i32), sh), m15);
-            _mm256_store_ps(kf.0[t].as_mut_ptr().add(8 * c), _mm256_cvtepi32_ps(idx));
+    if klo.is_null() {
+        for t in 0..16 {
+            for c in 0..D / 8 {
+                let w = (tile.add(t * kb4 + 4 * c) as *const u32).read_unaligned();
+                let idx = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(w as i32), sh), m15);
+                _mm256_store_ps(kf.0[t].as_mut_ptr().add(8 * c), _mm256_cvtepi32_ps(idx));
+            }
+            decode_row::<D>(v.add(t * qb3), scv[t], vf.0[t].as_mut_ptr());
         }
-        decode_row::<D>(v.add(t * qb3), scv[t], vf.0[t].as_mut_ptr());
+    } else {
+        for t in 0..16 {
+            for c in 0..D / 8 {
+                let wh = (tile.add(t * kb4 + 4 * c) as *const u32).read_unaligned();
+                let wl = (klo.add(t * kb4 + 4 * c) as *const u32).read_unaligned();
+                let hi = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(wh as i32), sh), m15);
+                let lo = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(wl as i32), sh), m15);
+                let idx = _mm256_or_si256(_mm256_slli_epi32::<4>(hi), lo);
+                _mm256_store_ps(kf.0[t].as_mut_ptr().add(8 * c), _mm256_cvtepi32_ps(idx));
+            }
+            decode_row::<D>(v.add(t * qb3), scv[t], vf.0[t].as_mut_ptr());
+        }
     }
     let q = &qs;
     // puntuaciones q_j·k_t = sesgo_j + (q_j ∘ esc)·códigos_t
@@ -1050,6 +1176,10 @@ mod tests {
                 threads: nth,
                 arena: arena.as_ptr() as usize,
                 kst: kst.as_ptr() as usize,
+                arena_klo: 0,
+                nu_k8: 0,
+                klo_tile: klo_bytes(D),
+                k8_slot: vec![None; nt],
                 req: req.as_ptr() as usize,
                 resp: resp.as_mut_ptr() as usize,
                 flags: flags.as_ptr() as usize,

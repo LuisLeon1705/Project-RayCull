@@ -9,7 +9,7 @@
 //!     `tok_scores_tiles`, `tok_mlp1`/`tok_mlp2`, `tok_scores_i4_ld` y `radix_topk_dyn` (empates y límites).
 use half::{bf16, f16};
 use raycull_cuda::*;
-use raycull_engine::tier::{attend_block, kst_bytes, tile_bytes, tq_unrotate, PState, KGRP, TQ_LEVELS};
+use raycull_engine::tier::{attend_block, attend_block_klo, klo_bytes, kst_bytes, tile_bytes, tq_unrotate, PState, KGRP, TQ_LEVELS};
 use std::sync::Mutex;
 
 static GPU_LOCK: Mutex<()> = Mutex::new(());
@@ -145,7 +145,7 @@ fn check_tesela_v4<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<(
         launch(&f_mig, (n as u32, (2 * nkv) as u32, 1), (D as u32, 1, 1), 0, &s,
             kargs![ck.ptr, cv.ptr, nmax_i, n_i, tk.ptr, tv.ptr, ld_i, sink_i, ring_i, arena.dptr, nu_i, z_i])?;
         launch(&f_kg, ((n / KGRP) as u32, nkv as u32, 1), (D as u32, 1, 1), 0, &s,
-            kargs![ck.ptr, nmax_i, sink_i, z_i, z_i, 0u64, arena.dptr, nu_i, z_i, z_i, kst.dptr, z_i])?;
+            kargs![ck.ptr, nmax_i, sink_i, z_i, z_i, 0u64, arena.dptr, nu_i, z_i, z_i, kst.dptr, z_i, 0u64, z_i, z_i])?;
     }
     s.sync()?;
 
@@ -243,7 +243,8 @@ fn check_tesela_v4<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<(
     let (sinkb_i, hrows_i, nbm_i) = ((sink / 16) as i32, hrows as i32, nbmax as i32);
     unsafe {
         launch(&f_prom, (np as u32, 1, 1), (256, 1, 1), 0, &s,
-            kargs![promo.dptr, arena.dptr, kst.dptr, nu_i, z_i, sinkb_i, hk8.ptr, hv8.ptr, hks.ptr, hvs.ptr, hrows_i, blk2slot.ptr, nbm_i])?;
+            kargs![promo.dptr, arena.dptr, kst.dptr, nu_i, z_i, sinkb_i, hk8.ptr, hv8.ptr, hks.ptr, hvs.ptr, hrows_i, blk2slot.ptr, nbm_i,
+                   0u64, z_i, z_i])?;
     }
     s.sync()?;
 
@@ -390,7 +391,7 @@ fn gpu_prefill_tc_multisegment_lse() -> Result<()> {
         launch(&f_mig, (n as u32, (2 * NKV) as u32, 1), (D as u32, 1, 1), 0, &s,
             kargs![ck.ptr, cv.ptr, n_i, n_i, tk.ptr, tv.ptr, ld_i, sink_i, ring_i, arena.dptr, nu_i, z_i])?;
         launch(&f_kg, ((n / KGRP) as u32, NKV as u32, 1), (D as u32, 1, 1), 0, &s,
-            kargs![ck.ptr, n_i, sink_i, z_i, z_i, 0u64, arena.dptr, nu_i, z_i, z_i, kst.dptr, z_i])?;
+            kargs![ck.ptr, n_i, sink_i, z_i, z_i, 0u64, arena.dptr, nu_i, z_i, z_i, kst.dptr, z_i, 0u64, z_i, z_i])?;
     }
     s.sync()?;
 
@@ -404,7 +405,7 @@ fn gpu_prefill_tc_multisegment_lse() -> Result<()> {
     unsafe {
         launch(&f_tc, (1, NQ as u32, 1), (128, 1, 1), 0, &s,
             kargs![q_dev.ptr, c_i, start_i, ck.ptr, cv.ptr, n_i, z_i, sink_i, 0u64, z_i, 0u64, z_i, 1i32,
-                   out_vram.ptr, z_i, z_i, z_i, -1i32, z_i, kp_max, 0u64, 1i32, 1i32, z_i, 0u64])?;
+                   out_vram.ptr, z_i, z_i, z_i, -1i32, z_i, kp_max, 0u64, 1i32, 1i32, z_i, 0u64, 0u64])?;
     }
 
     // Helper para ejecutar prefill denso en dos niveles con tamaño de segmento `seg` bloques
@@ -417,7 +418,7 @@ fn gpu_prefill_tc_multisegment_lse() -> Result<()> {
         unsafe {
             launch(&f_tc, (1, NQ as u32, 1), (128, 1, 1), 0, &s,
                 kargs![q_dev.ptr, c_i, start_i, tk.ptr, tv.ptr, ld_i, ring_i, sink_i, 0u64, f_i, 0u64, z_i, 1i32,
-                       out_ptr, z_i, z_i, z_i, nsink as i32, z_i, kp_max, st.ptr, 1i32, z_i, z_i, 0u64])?;
+                       out_ptr, z_i, z_i, z_i, nsink as i32, z_i, kp_max, st.ptr, 1i32, z_i, z_i, 0u64, 0u64])?;
         }
         // Llamadas de segmentos lejanos
         for sgi in 0..nseg {
@@ -433,7 +434,7 @@ fn gpu_prefill_tc_multisegment_lse() -> Result<()> {
                 launch(&f_tc, (1, NQ as u32, 1), (128, 1, 1), 0, &s,
                     kargs![q_dev.ptr, c_i, start_i, tk.ptr, tv.ptr, ld_i, ring_i, sink_i, seg_buf.ptr, f_i, 0u64, z_i, 1i32,
                            out_ptr, z_i, b0 as i32, (nsink + b0) as i32, (nsink + b0 + nb) as i32, z_i, kp_max,
-                           st.ptr, z_i, z_i, z_i, kseg_buf.ptr])?;
+                           st.ptr, z_i, z_i, z_i, kseg_buf.ptr, 0u64])?;
             }
         }
         // Última llamada: región local [nsink + nb_far, -1)
@@ -441,7 +442,7 @@ fn gpu_prefill_tc_multisegment_lse() -> Result<()> {
         unsafe {
             launch(&f_tc, (1, NQ as u32, 1), (128, 1, 1), 0, &s,
                 kargs![q_dev.ptr, c_i, start_i, tk.ptr, tv.ptr, ld_i, ring_i, sink_i, 0u64, f_i, 0u64, z_i, 1i32,
-                       out_ptr, z_i, z_i, (nsink + nb_far) as i32, -1i32, z_i, kp_max, st.ptr, z_i, 1i32, z_i, 0u64])?;
+                       out_ptr, z_i, z_i, (nsink + nb_far) as i32, -1i32, z_i, kp_max, st.ptr, z_i, 1i32, z_i, 0u64, 0u64])?;
         }
         s.sync()
     };
@@ -584,7 +585,7 @@ fn gpu_dual_chunk_attention_three_regions() -> Result<()> {
         unsafe {
             launch(&f_tc, (1, NQ as u32, 1), (128, 1, 1), 0, &s,
                 kargs![qrot_ch.at(qv * NQ * c_len * D * 4), c_i, start_i, ck.ptr, cv.ptr, n_i, z_i, 64i32, 0u64, z_i,
-                       0u64, z_i, 1i32, out_pf.ptr, z_i, z_i, z_i, -1i32, kp0, kp1, st.ptr, ini, fin, z_i, 0u64])?;
+                       0u64, z_i, 1i32, out_pf.ptr, z_i, z_i, z_i, -1i32, kp0, kp1, st.ptr, ini, fin, z_i, 0u64, 0u64])?;
         }
     }
     s.sync()?;
@@ -699,7 +700,7 @@ fn gpu_dual_chunk_attention_three_regions() -> Result<()> {
         launch(&f_mig, (n as u32, (2 * NKV) as u32, 1), (D as u32, 1, 1), 0, &s,
             kargs![ck.ptr, cv.ptr, n_i, n_i, tk.ptr, tv.ptr, 4160i32, 64i32, 4096i32, arena.dptr, NKV as i32, z_i])?;
         launch(&f_kg, ((n / KGRP) as u32, NKV as u32, 1), (D as u32, 1, 1), 0, &s,
-            kargs![ck.ptr, n_i, 64i32, z_i, z_i, 0u64, arena.dptr, NKV as i32, z_i, z_i, kst.dptr, z_i])?;
+            kargs![ck.ptr, n_i, 64i32, z_i, z_i, 0u64, arena.dptr, NKV as i32, z_i, z_i, kst.dptr, z_i, 0u64, z_i, z_i])?;
     }
     s.sync()?;
     let mut q3 = vec![0f32; 3 * NQ * D];
@@ -973,5 +974,292 @@ fn gpu_tokidx_d16_and_d32_scoring_and_topk() -> Result<()> {
     check_tokidx(&gpu, 128, 28, 4, 16)?;
     check_tokidx(&gpu, 128, 28, 4, 32)?;
     check_tokidx(&gpu, 64, 14, 2, 32)?;
+    Ok(())
+}
+
+// =================================================================================================
+// 5. Alta precisión K8 por capa: kgroup_put(klo) → attend_block_klo, tier_promote(hk16 bf16) →
+//    attn_decode_blk y gather_tiles(klo) → attn_prefill_tc(klostg) frente a referencia escalar f64
+// =================================================================================================
+
+fn check_k8_layer<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()> {
+    const G: usize = 7;
+    let (model_cubin, _) = engine_cubins(D, nq, nkv)?;
+    let m = gpu.module(model_cubin)?;
+    let f_mig = m.func("tier_migrate")?;
+    let f_kg = m.func("kgroup_put")?;
+    let f_prom = m.func("tier_promote")?;
+    let f_dec = m.func("attn_decode_blk")?;
+    let f_red = m.func("attn_decode_reduce")?;
+    let f_gath = m.func("gather_tiles")?;
+    let f_tc = m.func("attn_prefill_tc")?;
+    let s = Stream::new()?;
+
+    let (sink, ring) = (64usize, 4096usize);
+    let ld = sink + ring;
+    let n = 4 * KGRP; // 256 tokens: [0..64) sumidero, [64..192) lejanos (8 bloques), [192..256) locales
+    let (nu, tile, kstb, klob) = (nkv, tile_bytes(D), kst_bytes(D), klo_bytes(D));
+
+    let mut rng = Rng::new(777 + D as u32);
+    let mut k_h = vec![bf16::ZERO; nkv * n * D];
+    let mut v_h = vec![bf16::ZERO; nkv * n * D];
+    for hv in 0..nkv {
+        for p in 0..n {
+            for c in 0..D {
+                let idx = (hv * n + p) * D + c;
+                k_h[idx] = bf16::from_f32(rng.sym() * if c % 7 == 0 { 3.5 } else { 1.0 } + if c % 13 == 0 { 15.0 } else { 0.0 });
+                v_h[idx] = bf16::from_f32(rng.sym() * if c % 5 == 0 { 2.0 } else { 1.0 });
+            }
+        }
+    }
+    let ck = gpu.alloc(k_h.len() * 2)?;
+    let cv = gpu.alloc(v_h.len() * 2)?;
+    htod(ck.ptr, &k_h)?;
+    htod(cv.ptr, &v_h)?;
+
+    let tk = gpu.alloc(nkv * ld * D * 2)?;
+    let tv = gpu.alloc(nkv * ld * D * 2)?;
+    let mut arena = gpu.alloc_host((n / 16) * nu * tile, HOST_PORTABLE | HOST_MAPPED)?;
+    arena.as_mut_slice::<u8>().fill(0);
+    let mut kst = gpu.alloc_host((n / KGRP) * nu * kstb, HOST_PORTABLE | HOST_MAPPED)?;
+    kst.as_mut_slice::<u8>().fill(0);
+    let mut klo = gpu.alloc_host((n / 16) * nu * klob, HOST_PORTABLE | HOST_MAPPED)?;
+    klo.as_mut_slice::<u8>().fill(0);
+
+    let (nmax_i, n_i, ld_i, sink_i, ring_i, nu_i, z_i) = (n as i32, n as i32, ld as i32, sink as i32, ring as i32, nu as i32, 0i32);
+    unsafe {
+        launch(&f_mig, (n as u32, (2 * nkv) as u32, 1), (D as u32, 1, 1), 0, &s,
+            kargs![ck.ptr, cv.ptr, nmax_i, n_i, tk.ptr, tv.ptr, ld_i, sink_i, ring_i, arena.dptr, nu_i, z_i])?;
+        launch(&f_kg, ((n / KGRP) as u32, nkv as u32, 1), (D as u32, 1, 1), 0, &s,
+            kargs![ck.ptr, nmax_i, sink_i, z_i, z_i, 0u64, arena.dptr, nu_i, z_i, z_i, kst.dptr, z_i, klo.dptr, nu_i, z_i])?;
+    }
+    s.sync()?;
+
+    // 5A) Error de reconstrucción de K en modo K8 (debe ser >10× menor que int4: rel-RMSE < 0.002)
+    let (abuf, kbuf, lbuf) = (arena.as_slice::<u8>(), kst.as_slice::<u8>(), klo.as_slice::<u8>());
+    let kb4 = D / 2;
+    let mut rec_k = vec![vec![Vec::new(); n]; nkv];
+    let mut rec_v = vec![vec![Vec::new(); n]; nkv];
+    let mut sum_ek2 = 0f64;
+    let mut worst_k = 0f64;
+    for hv in 0..nkv {
+        for p in 0..n {
+            let (_, rv) = decode_v4_token(abuf, kbuf, nu, hv, p, D);
+            let ab = p / 16;
+            let tt = p % 16;
+            let tp = &abuf[(ab * nu + hv) * tile..];
+            let lp = &lbuf[(ab * nu + hv) * klob..];
+            let kp = &kbuf[((ab / 4) * nu + hv) * kstb..];
+            let rd_f16 = |b: &[u8], i: usize| f16::from_le_bytes([b[2 * i], b[2 * i + 1]]).to_f32() as f64;
+            let rk: Vec<f64> = (0..D)
+                .map(|c| {
+                    let hi = ((tp[tt * kb4 + c / 2] >> (4 * (c & 1))) & 15) as u32;
+                    let lo = ((lp[tt * kb4 + c / 2] >> (4 * (c & 1))) & 15) as u32;
+                    let code = (hi << 4) | lo;
+                    rd_f16(kp, c) + code as f64 * rd_f16(kp, D + c)
+                })
+                .collect();
+            let ok: Vec<f64> = (0..D).map(|c| k_h[(hv * n + p) * D + c].to_f32() as f64).collect();
+            let ek = (ok.iter().zip(&rk).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / ok.iter().map(|a| a * a).sum::<f64>()).sqrt();
+            sum_ek2 += ek * ek;
+            worst_k = worst_k.max(ek);
+            rec_k[hv][p] = rk;
+            rec_v[hv][p] = rv;
+        }
+    }
+    let rms_k = (sum_ek2 / (nkv * n) as f64).sqrt();
+    eprintln!("  [tesela K8 D={D}] K rel-RMSE={rms_k:.5} (max {worst_k:.5})");
+    assert!(rms_k < 2e-3 && worst_k < 5e-3, "D={D}: error K8 demasiado alto (rms={rms_k:.5}, max={worst_k:.5})");
+
+    // 5B) CPU AVX2 attend_block_klo frente a referencia escalar f64
+    let mut q_all = vec![0f32; nq * D];
+    for x in q_all.iter_mut() { *x = rng.sym() * 0.4; }
+    let sc = 1.0 / (D as f32).sqrt();
+    for hv in 0..nkv {
+        let mut qg = [[0f32; D]; G];
+        for j in 0..G {
+            for c in 0..D { qg[j][c] = q_all[(hv * G + j) * D + c] * sc; }
+        }
+        let mut st = PState::<D>::new();
+        for blk in 0..8usize {
+            let ab = sink / 16 + blk;
+            let tp = unsafe { arena.ptr.add((ab * nu + hv) * tile) };
+            let kp = unsafe { kst.ptr.add(((ab / 4) * nu + hv) * kstb) };
+            let lp = unsafe { klo.ptr.add((ab * nu + hv) * klob) };
+            unsafe { attend_block_klo(&qg, tp, kp, lp, &mut st) };
+        }
+        for j in 0..G {
+            let q64: Vec<f64> = (0..D).map(|c| q_all[(hv * G + j) * D + c] as f64).collect();
+            let (o_ref, lse_ref) = attend_f64(&q64, &rec_k[hv][64..192], &rec_v[hv][64..192]);
+            let lse_got = st.m[j] as f64 + (st.l[j] as f64).ln();
+            assert!((lse_got - lse_ref).abs() < 2e-3 * (1.0 + lse_ref.abs()), "D={D} K8 CPU lse {lse_got} vs {lse_ref}");
+            let mut got: Vec<f32> = st.acc[j].iter().map(|a| a / st.l[j]).collect();
+            tq_unrotate(hv, &mut got);
+            for c in 0..D {
+                assert!((got[c] as f64 - o_ref[c]).abs() < 3e-3 * (1.0 + o_ref[c].abs()), "D={D} K8 CPU out {} vs {}", got[c], o_ref[c]);
+            }
+        }
+    }
+
+    // 5C) GPU tier_promote(klo, hks=0 → hk16 bf16 sin rotar) → attn_decode_blk + reduce frente a f64
+    let sel_blks = [0i32, 3, 5, 7];
+    let (hslots, nbmax) = (8usize, 16usize);
+    let hrows = hslots * 16;
+    let hk16 = gpu.alloc(nkv * hrows * D * 2)?;
+    let hv8 = gpu.alloc(nkv * hrows * D)?;
+    let hvs = gpu.alloc(nkv * hrows * 4)?;
+    let blk2slot = gpu.alloc(nkv * nbmax * 4)?;
+    memset_async(blk2slot.ptr, 0xff, blk2slot.bytes, &s)?;
+    let np = nkv * sel_blks.len();
+    let mut promo = gpu.alloc_host((4 + 4 * np) * 4, HOST_PORTABLE | HOST_MAPPED)?;
+    {
+        let p = promo.as_mut_slice::<i32>();
+        p[0] = np as i32;
+        let mut idx = 0;
+        for hv in 0..nkv {
+            for (slot, &b) in sel_blks.iter().enumerate() {
+                p[4 + 4 * idx] = hv as i32;
+                p[4 + 4 * idx + 1] = b;
+                p[4 + 4 * idx + 2] = slot as i32;
+                p[4 + 4 * idx + 3] = -1;
+                idx += 1;
+            }
+        }
+    }
+    let (sinkb_i, hrows_i, nbm_i) = ((sink / 16) as i32, hrows as i32, nbmax as i32);
+    unsafe {
+        launch(&f_prom, (np as u32, 1, 1), (256, 1, 1), 0, &s,
+            kargs![promo.dptr, arena.dptr, kst.dptr, nu_i, z_i, sinkb_i, hk16.ptr, hv8.ptr, 0u64, hvs.ptr, hrows_i, blk2slot.ptr, nbm_i,
+                   klo.dptr, nu_i, z_i])?;
+    }
+    let q_dev = gpu.alloc(q_all.len() * 4)?;
+    htod(q_dev.ptr, &q_all)?;
+    let dyn_val = StepDyn { pos: (n - 1) as i32, pruned: 1, local0: 192, nfar: 128, nb: 8, k: sel_blks.len() as i32, qscale: 1.0, ..Default::default() };
+    let dyn_dev = gpu.alloc(std::mem::size_of::<StepDyn>())?;
+    htod(dyn_dev.ptr, std::slice::from_ref(&dyn_val))?;
+    let mut blist_h = vec![0i32; nkv * sel_blks.len()];
+    for hv in 0..nkv {
+        for slot in 0..sel_blks.len() { blist_h[hv * sel_blks.len() + slot] = slot as i32; }
+    }
+    let blist = gpu.alloc(blist_h.len() * 4)?;
+    htod(blist.ptr, &blist_h)?;
+    let splits = 8usize;
+    let pm = gpu.alloc(nq * splits * 4)?;
+    let pl = gpu.alloc(nq * splits * 4)?;
+    let pacc = gpu.alloc(nq * splits * D * 4)?;
+    let out_dev = gpu.alloc(nq * D * 2)?;
+    let lse_dev = gpu.alloc(nq * 4)?;
+    unsafe {
+        launch(&f_dec, (splits as u32, nkv as u32, 1), (128, 1, 1), 0, &s,
+            kargs![q_dev.ptr, tk.ptr, tv.ptr, ld_i, blist.ptr, sel_blks.len() as i32, 0u64, ld as i32, sink_i, ring_i, dyn_dev.ptr,
+                   pm.ptr, pl.ptr, pacc.ptr, -1i32, z_i, 0u64, z_i, splits as i32, hk16.ptr, hv8.ptr, 0u64, hvs.ptr, hrows_i, z_i, z_i])?;
+        launch(&f_red, (nq as u32, 1, 1), (D as u32, 1, 1), 0, &s,
+            kargs![pm.ptr, pl.ptr, pacc.ptr, splits as i32, out_dev.ptr, lse_dev.ptr])?;
+    }
+    s.sync()?;
+    let mut out_gpu = vec![bf16::ZERO; nq * D];
+    let mut lse_gpu = vec![0f32; nq];
+    dtoh(&mut out_gpu, out_dev.ptr)?;
+    dtoh(&mut lse_gpu, lse_dev.ptr)?;
+    let (mut max_o_err, mut max_lse_err) = (0f64, 0f64);
+    for hv in 0..nkv {
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        for p in 0..sink {
+            ks.push((0..D).map(|c| k_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+            vs.push((0..D).map(|c| v_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+        }
+        for &b in &sel_blks {
+            for tt in 0..16 {
+                let p = sink + b as usize * 16 + tt;
+                ks.push(rec_k[hv][p].clone());
+                vs.push(rec_v[hv][p].clone());
+            }
+        }
+        for p in 192..n {
+            ks.push((0..D).map(|c| k_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+            vs.push((0..D).map(|c| v_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+        }
+        for j in 0..G {
+            let h = hv * G + j;
+            let q64: Vec<f64> = (0..D).map(|c| q_all[h * D + c] as f64).collect();
+            let (o_ref, lse_ref) = attend_f64(&q64, &ks, &vs);
+            max_lse_err = max_lse_err.max((lse_gpu[h] as f64 - lse_ref).abs());
+            for c in 0..D { max_o_err = max_o_err.max((out_gpu[h * D + c].to_f32() as f64 - o_ref[c]).abs()); }
+        }
+    }
+    assert!(max_lse_err < 1.5e-2, "D={D}: error LSE K8 hk16→decode = {max_lse_err:.4}");
+    assert!(max_o_err < 2e-2, "D={D}: error salida K8 hk16→decode = {max_o_err:.4}");
+
+    // 5D) GPU gather_tiles(klo) → attn_prefill_tc(klostg) frente a referencia escalar f64
+    let c_len = 64usize;
+    let start = 192usize;
+    let kt = sel_blks.len();
+    let mut sel_pf_h = vec![0i32; nkv * kt];
+    for hv in 0..nkv {
+        for (j, &b) in sel_blks.iter().enumerate() { sel_pf_h[hv * kt + j] = b; }
+    }
+    let sel_pf = gpu.alloc(sel_pf_h.len() * 4)?;
+    htod(sel_pf.ptr, &sel_pf_h)?;
+    let cstg = gpu.alloc(nkv * kt * tile)?;
+    let kcstg = gpu.alloc(nkv * kt * kstb)?;
+    let klocstg = gpu.alloc(nkv * kt * klob)?;
+    let mut q_pf_h = vec![0f32; nq * c_len * D];
+    for x in q_pf_h.iter_mut() { *x = rng.sym() * 0.4; }
+    let q_pf = gpu.alloc(q_pf_h.len() * 4)?;
+    htod(q_pf.ptr, &q_pf_h)?;
+    let out_pf = gpu.alloc(c_len * nq * D * 2)?;
+    unsafe {
+        launch(&f_gath, (kt as u32, 1, nkv as u32), (128, 1, 1), 0, &s,
+            kargs![sel_pf.ptr, kt as i32, 1i32, arena.dptr, nu_i, z_i, sinkb_i, cstg.ptr, kst.dptr, kcstg.ptr,
+                   klo.dptr, nu_i, z_i, klocstg.ptr])?;
+        launch(&f_tc, (1, nq as u32, 1), (128, 1, 1), 0, &s,
+            kargs![q_pf.ptr, c_len as i32, start as i32, tk.ptr, tv.ptr, ld_i, ring_i, sink_i, cstg.ptr, start as i32,
+                   sel_pf.ptr, kt as i32, 1i32, out_pf.ptr, 1i32, z_i, z_i, -1i32, z_i, i32::MAX, 0u64, 1i32, 1i32, z_i,
+                   kcstg.ptr, klocstg.ptr])?;
+    }
+    s.sync()?;
+    let mut pf_gpu = vec![bf16::ZERO; c_len * nq * D];
+    dtoh(&mut pf_gpu, out_pf.ptr)?;
+    let mut max_pf_err = 0f64;
+    for r in [0usize, 31, 63] {
+        let pos = start + r;
+        for hv in 0..nkv {
+            let mut ks = Vec::new();
+            let mut vs = Vec::new();
+            for p in 0..sink {
+                ks.push((0..D).map(|c| k_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+                vs.push((0..D).map(|c| v_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+            }
+            for &b in &sel_blks {
+                for tt in 0..16 {
+                    let p = sink + b as usize * 16 + tt;
+                    ks.push(rec_k[hv][p].clone());
+                    vs.push(rec_v[hv][p].clone());
+                }
+            }
+            for p in start..=pos {
+                ks.push((0..D).map(|c| k_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+                vs.push((0..D).map(|c| v_h[(hv * n + p) * D + c].to_f32() as f64).collect());
+            }
+            for j in 0..G {
+                let h = hv * G + j;
+                let q64: Vec<f64> = (0..D).map(|c| q_pf_h[(h * c_len + r) * D + c] as f64).collect();
+                let (o_ref, _) = attend_f64(&q64, &ks, &vs);
+                for c in 0..D { max_pf_err = max_pf_err.max((pf_gpu[(r * nq + h) * D + c].to_f32() as f64 - o_ref[c]).abs()); }
+            }
+        }
+    }
+    assert!(max_pf_err < 2.5e-2, "D={D}: error prefill_tc K8 gather→tc = {max_pf_err:.4}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requiere GPU CUDA"]
+fn gpu_k8_arena_and_hot_bf16_roundtrip() -> Result<()> {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new(0)?;
+    check_k8_layer::<64>(&gpu, 14, 2)?;
+    check_k8_layer::<128>(&gpu, 28, 4)?;
     Ok(())
 }
