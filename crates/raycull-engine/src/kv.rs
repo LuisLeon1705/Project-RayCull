@@ -1,33 +1,11 @@
-//! Memoria KV de las capas de memoria en dos niveles + anillo local.
+//! Caché caliente CLOCK en VRAM para bloques de 16 tokens de las capas `Memory`.
 //!
-//! - `LocalRing`: sumidero + ventana local por capa (siempre en VRAM).
-//! - `HotCache`: caché de bloques de S tokens en VRAM con reemplazo CLOCK (por capa, cabeza KV y flujo).
-//!   Cada paso recibe la selección del índice; los aciertos se atienden en GPU, los fallos se traen a
-//!   ranuras libres (expulsando LRU no fijadas) y lo que no cabe se atiende en la CPU (nivel 2).
-//! - `ColdLayout`: disposición del arena int8 en RAM (la de B4: [bloque][cabeza][K|V][S][D] + escalas).
-
-/// Anillo para sumidero + ventana: posición absoluta -> ranura.
-#[derive(Clone, Debug)]
-pub struct LocalRing {
-    pub sink: usize,
-    pub window: usize,
-}
-
-impl LocalRing {
-    pub fn slots(&self) -> usize {
-        self.sink + self.window
-    }
-    /// Ranura de la posición `t` (los `sink` primeros tokens son fijos).
-    pub fn slot(&self, t: usize) -> usize {
-        if t < self.sink { t } else { self.sink + (t - self.sink) % self.window }
-    }
-    /// ¿Sigue residente la posición `t` cuando la última escrita es `last`?
-    pub fn resident(&self, t: usize, last: usize) -> bool {
-        t < self.sink || (t <= last && last - t < self.window)
-    }
-}
+//! Cada unidad (capa × cabeza KV) mantiene una `HotCache`: cada paso recibe la selección del índice; los
+//! aciertos se atienden en GPU, hasta `max_fetch` fallos se promueven a ranuras libres/expulsadas (fijando
+//! los bloques del paso para no expulsarlos entre sí) y el resto queda en el nivel en RAM (CPU AVX2).
 
 pub const NIL: u32 = u32::MAX;
+const CPU_SEEN: u32 = u32::MAX - 1;
 
 /// Resultado de planificar un paso contra la caché caliente.
 #[derive(Debug, Default, PartialEq)]
@@ -42,7 +20,7 @@ pub struct StepPlan {
 
 /// Caché de bloques en ranuras de VRAM con reemplazo CLOCK (segunda oportunidad, aproxima LRU).
 /// Tablas planas sin hash ni lista enlazada: un acierto toca 2 posiciones (bloque -> ranura y bit de uso),
-/// lo que importa porque con 48 unidades las tablas no caben en L2 y cada acceso aleatorio va a L3.
+/// lo que importa porque con decenas de unidades las tablas no caben en L2 y cada acceso aleatorio va a L3.
 pub struct HotCache {
     cap: usize,
     slot_block: Vec<u32>,
@@ -72,7 +50,7 @@ impl HotCache {
     }
 
     pub fn contains(&self, b: u32) -> bool {
-        self.map[b as usize] != NIL
+        self.map.get(b as usize).is_some_and(|&s| s < CPU_SEEN)
     }
 
     /// Planifica un paso sin límite de promoción.
@@ -88,7 +66,7 @@ impl HotCache {
         plan
     }
 
-    /// Como `plan_step_budget`, reutilizando los vectores de `plan` (se vacían).
+    /// Como `plan_step_budget`, reutilizando los vectores de `plan` (se vacían). Deduplica bloques repetidos.
     pub fn plan_into(&mut self, blocks: &[u32], max_fetch: usize, plan: &mut StepPlan) {
         plan.hits.clear();
         plan.fetch.clear();
@@ -97,7 +75,10 @@ impl HotCache {
         let step = self.step;
         for &b in blocks {
             let s = self.map[b as usize];
-            if s != NIL {
+            if s < CPU_SEEN {
+                if self.pin[s as usize] == step {
+                    continue;
+                }
                 self.refb[s as usize] = 1;
                 self.pin[s as usize] = step;
                 plan.hits.push((b, s));
@@ -107,7 +88,8 @@ impl HotCache {
             if self.map[b as usize] != NIL {
                 continue;
             }
-            if plan.fetch.len() >= max_fetch {
+            if plan.fetch.len() >= max_fetch || self.cap == 0 {
+                self.map[b as usize] = CPU_SEEN;
                 plan.cpu.push(b);
                 continue;
             }
@@ -143,8 +125,14 @@ impl HotCache {
                     self.pin[s as usize] = step;
                     plan.fetch.push((b, s, old));
                 }
-                None => plan.cpu.push(b),
+                None => {
+                    self.map[b as usize] = CPU_SEEN;
+                    plan.cpu.push(b);
+                }
             }
+        }
+        for &b in &plan.cpu {
+            self.map[b as usize] = NIL;
         }
         self.stats.0 += plan.hits.len() as u64;
         self.stats.1 += plan.fetch.len() as u64;
@@ -162,41 +150,9 @@ impl HotCache {
     }
 }
 
-/// Disposición del arena lejano int8 en RAM (B4): por tesela (bloque, cabeza) K[S][D] i8, V[S][D] i8,
-/// escalas K[S] f32 y V[S] f32.
-#[derive(Clone, Copy, Debug)]
-pub struct ColdLayout {
-    pub block: usize,
-    pub heads: usize,
-    pub head_dim: usize,
-}
-
-impl ColdLayout {
-    pub fn tile_bytes(&self) -> usize {
-        2 * self.block * self.head_dim + 8 * self.block
-    }
-    pub fn offset(&self, block: usize, head: usize) -> usize {
-        (block * self.heads + head) * self.tile_bytes()
-    }
-    pub fn bytes_for_tokens(&self, tokens: usize) -> usize {
-        tokens.div_ceil(self.block) * self.heads * self.tile_bytes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ring() {
-        let r = LocalRing { sink: 64, window: 1024 };
-        assert_eq!(r.slot(10), 10);
-        assert_eq!(r.slot(64), 64);
-        assert_eq!(r.slot(64 + 1024), 64);
-        assert!(r.resident(5, 100_000));
-        assert!(r.resident(100_000 - 1023, 100_000));
-        assert!(!r.resident(100_000 - 1024, 100_000));
-    }
 
     #[test]
     fn lru_hits_fetch_cpu() {
@@ -216,9 +172,30 @@ mod tests {
     }
 
     #[test]
-    fn cold_layout() {
-        let l = ColdLayout { block: 16, heads: 2, head_dim: 64 };
-        assert_eq!(l.tile_bytes(), 2 * 16 * 64 + 128);
-        assert_eq!(l.offset(1, 1), 3 * l.tile_bytes());
+    fn hot_cache_cap_zero_and_duplicates() {
+        // cap = 0: nunca promueve y deduplica bloques repetidos en `cpu`
+        let mut c0 = HotCache::new(0, 64);
+        let p = c0.plan_step(&[5, 5, 2, 7, 2, 5]);
+        assert!(p.hits.is_empty());
+        assert!(p.fetch.is_empty());
+        assert_eq!(p.cpu, vec![5, 2, 7]);
+        assert_eq!(c0.len(), 0);
+        assert!(!c0.contains(5));
+        assert_eq!(c0.stats, (0, 0, 3));
+
+        // cap > 0 con duplicados tanto en hits, como en fetch y en cpu (límite de promoción)
+        let mut c = HotCache::new(4, 64);
+        let p1 = c.plan_step(&[1, 1, 2, 2]);
+        assert_eq!(p1.hits.len(), 0);
+        assert_eq!(p1.fetch.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(p1.cpu.is_empty());
+
+        let p2 = c.plan_step_budget(&[1, 1, 2, 3, 3, 4, 4, 5, 5], 1);
+        assert_eq!(p2.hits.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(p2.fetch.iter().map(|x| x.0).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(p2.cpu, vec![4, 5]);
+        assert!(c.contains(1) && c.contains(2) && c.contains(3));
+        assert!(!c.contains(4) && !c.contains(5));
+        assert_eq!(c.stats, (2, 3, 2));
     }
 }

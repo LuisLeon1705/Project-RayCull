@@ -193,6 +193,7 @@ version = "0.0.1"
 dependencies = [
  "half",
  "raycull-cuda",
+ "raycull-engine",
  "windows-sys",
 ]
 

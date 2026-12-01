@@ -50,10 +50,6 @@ extern "C" __global__ void silu_mul(const float* __restrict__ gu, bf16* __restri
     }
 }
 
-extern "C" __global__ void f32_to_bf16(const float* __restrict__ x, bf16* __restrict__ y, int n) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = __float2bfloat16(x[i]);
-}
-
 // argmax de un vector (un CTA de 1024 hilos)
 extern "C" __global__ void argmax_f32(const float* __restrict__ v, int n, int* __restrict__ out) {
     float best = -FLT_MAX;
@@ -431,7 +427,7 @@ attn_decode_blk(const float* __restrict__ q_rot, const bf16* __restrict__ ck, co
                 const float* __restrict__ hvs, int hrows, int hot_u, int kl) {
     const int g = blockIdx.y, t = dyn->pos;
     const bool pr = blist && dyn->pruned;
-    const int nbk = pr ? (nblk ? nblk[g] : (kl > 0 ? min(kl, dyn->K) : dyn->K)) : 0, local0 = pr ? dyn->local0 : 0;
+    const int nbk = pr ? (nblk ? nblk[g] : (kl > 0 ? min(kl, min(dyn->nb, bstride)) : dyn->K)) : 0, local0 = pr ? dyn->local0 : 0;
     const int ntok = pr ? sink + nbk * 16 + t - local0 + 1 : t + 1;
     const int tps = max((ntok + gridDim.x - 1) / gridDim.x, 64);
     const int* bl = blist ? blist + (size_t)g * bstride : nullptr;
@@ -463,7 +459,7 @@ extern "C" __global__ void attn_decode_reduce(const float* __restrict__ pm, cons
         L += pl[base + s] * e;
         A += pacc[(base + s) * D + d] * e;
     }
-    out[h * D + d] = __float2bfloat16(A / L);
+    out[h * D + d] = __float2bfloat16(L > 0.f ? A / L : 0.f);
     if (d == 0 && lse) lse[h] = M + logf(L);
 }
 
@@ -495,7 +491,6 @@ extern "C" __global__ void step_setup(const volatile int* __restrict__ in, int W
     if (pr) K = min(kfix > 0 ? kfix : max((int)floor(nb * keep + 0.5), 1), min(nb, kmax));
     dyn->pos = t; dyn->token = token; dyn->seq = seq; dyn->pruned = pr; dyn->local0 = local0;
     dyn->nfar = nfar; dyn->nb = nb; dyn->K = K;
-    dyn->ntok_dense[0] = dyn->ntok_dense[1] = t + 1;
     dyn->qscale = temp_orig > 0 ? fmaxf(1.f, 0.1f * logf((float)(t + 1) / (float)temp_orig) + 1.f) : 1.f;
     ids[0] = token;
 }
@@ -519,8 +514,8 @@ tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const in
           int* __restrict__ hlist, int* __restrict__ nh, int nqv, int kl) {
     // pedido: [0] K, [1] t, [2] nº de variantes de q; q_rot [nqv][NQ][D]; selección [NKV][kmax]
     // hlist [NKV][kmax] ranuras calientes y, a continuación, hblk [NKV][kmax] sus bloques (para DCA)
-    // kl > 0: presupuesto propio de la capa (≤ dyn->K)
-    const int K = dyn->pruned ? (kl > 0 ? min(kl, dyn->K) : dyn->K) : 0;
+    // kl > 0: presupuesto propio de la capa (acotado a nb y kmax); 0 = el global dyn->K
+    const int K = dyn->pruned ? (kl > 0 ? min(kl, min(dyn->nb, kmax)) : dyn->K) : 0;
     int* reqi = reinterpret_cast<int*>(req);
     int* hblk = hlist + NKV * kmax;
     for (int i = threadIdx.x; i < nqv * NQ * D; i += blockDim.x) req[16 + i] = q_rot[i];
@@ -597,7 +592,7 @@ extern "C" __global__ void attn_reduce_tier(const float* __restrict__ pm, const 
         L += lc * e;
         A += ac * e;
     }
-    out[h * D + d] = __float2bfloat16(A / L);
+    out[h * D + d] = __float2bfloat16(L > 0.f ? A / L : 0.f);
 }
 
 // Aplica las promociones que decidió la LRU de la CPU: copia el bloque del arena (RAM, zero-copy) a su ranura de
@@ -668,8 +663,8 @@ tier_promote(const int* __restrict__ promo, const uint8_t* __restrict__ arena, c
     }
     __syncthreads();
     for (int i = threadIdx.x; i < 16 * D; i += blockDim.x) {
-        hk8[r0 * D + i] = (int8_t)rintf(kb[i / D][i % D] / rk[i / D]);
-        hv8[r0 * D + i] = (int8_t)rintf(vb[i / D][i % D] / rs[i / D]);
+        hk8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(kb[i / D][i % D] / rk[i / D]), -127.f), 127.f);
+        hv8[r0 * D + i] = (int8_t)fminf(fmaxf(rintf(vb[i / D][i % D] / rs[i / D]), -127.f), 127.f);
     }
     if (threadIdx.x == 0) {
         if (old >= 0) blk2slot[(size_t)g * nbmax + old] = -1;

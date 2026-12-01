@@ -13,7 +13,9 @@ use std::sync::Arc;
 pub const MISC_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/misc.cubin"));
 pub const PING_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ping.cubin"));
 pub const ATTN_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn.cubin"));
+pub const TOKIDX_BENCH_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_bench.cubin"));
 pub const TOKIDX_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx.cubin"));
+pub const TOKIDX_CUBIN_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_i32.cubin"));
 pub const MODEL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model.cubin"));
 /// Variantes para head_dim 128 (Qwen2.5-7B: 28 cabezas Q, 4 KV).
 pub const MODEL_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model_d128.cubin"));
@@ -25,6 +27,7 @@ pub const TOKIDX_CUBIN_D128_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"),
 pub fn tokidx_cubin(head_dim: usize, nq: usize, nkv: usize, didx: usize) -> Result<&'static [u8]> {
     match (head_dim, nq, nkv, didx) {
         (64, 14, 2, 16) => Ok(TOKIDX_CUBIN),
+        (64, 14, 2, 32) => Ok(TOKIDX_CUBIN_I32),
         (128, 28, 4, 16) => Ok(TOKIDX_CUBIN_D128),
         (128, 28, 4, 32) => Ok(TOKIDX_CUBIN_D128_I32),
         g => Err(format!("índice sin kernels compilados (head_dim, Q, KV, d) = {g:?}; añádelo en build.rs").into()),

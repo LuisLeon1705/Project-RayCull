@@ -9,15 +9,7 @@ use windows_sys::Win32::System::Memory::{
     GetLargePageMinimum, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE,
     PAGE_READWRITE,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadAffinityMask};
-
-/// Fija el hilo actual a un procesador lógico. En Windows los hermanos SMT son contiguos:
-/// núcleo físico c -> lógicos 2c y 2c+1.
-pub fn pin_current_thread(cpu: usize) {
-    unsafe {
-        SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu);
-    }
-}
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Procesadores lógicos para `n` hilos: uno por núcleo físico (0,2,4,...) hasta 8; luego todos.
 pub fn cpus_for(n: usize) -> Vec<usize> {

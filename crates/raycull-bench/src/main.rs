@@ -9,7 +9,6 @@ mod b4;
 mod b5;
 mod b6;
 mod cpu_attn;
-mod pool;
 mod summary;
 mod sys;
 mod util;

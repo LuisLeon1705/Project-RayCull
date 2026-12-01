@@ -157,6 +157,7 @@ struct Kern {
     promote: Func,
     migrate: Func,
     kgroup: Func,
+    gather: Func,
     prefill_tc: Func,
     // pesos int4
     gemv_q4: Func,
@@ -201,8 +202,21 @@ pub struct TokIndexGpu {
 }
 
 impl TokIndexGpu {
+    /// Lee la dimensión `d` del índice (16 o 32) desde la cabecera safetensors sin cargar los pesos a VRAM.
+    pub fn peek_dim(file: &Path) -> Result<usize> {
+        let f = std::fs::File::open(file)?;
+        let mmap = unsafe { memmap2::Mmap::map(&f)? };
+        let (_, meta) = SafeTensors::read_metadata(&mmap)?;
+        if let Some(d) = meta.metadata().as_ref().and_then(|m| m.get("d")).and_then(|s| s.parse::<usize>().ok()) {
+            return Ok(d);
+        }
+        let st = SafeTensors::deserialize(&mmap)?;
+        Ok(st.tensor("phi_w2").map_err(|e| format!("phi_w2: {e}"))?.shape()[2])
+    }
+
     pub fn load(gpu: &Gpu, file: &Path, nmax: usize, cmax: usize, keep: f64) -> Result<Self> {
-        Self::load_kmax(gpu, file, nmax, cmax, ((nmax / 16) as f64 * keep).ceil() as usize + 2)
+        let nbmax = (nmax / 16).max(1);
+        Self::load_kmax(gpu, file, nmax, cmax, (((nmax / 16) as f64 * keep).ceil() as usize + 2).min(nbmax))
     }
 
     /// Como `load`, con el máximo de bloques elegidos por cabeza dado (para un presupuesto fijo de bloques).
@@ -229,8 +243,9 @@ impl TokIndexGpu {
         }
         let li = layers.len();
         let tok_cubin = tokidx_cubin(d, g * nkv, nkv, di)?;
-        if di == 32 && cmax > 1024 {
-            return Err("el índice d=32 admite trozos de prefill de hasta 1024 tokens (--cmax)".into());
+        let cmax_lim = if di == 32 { 1024 } else { 2048 };
+        if cmax > cmax_lim {
+            return Err(format!("el índice d={di} admite trozos de prefill de hasta {cmax_lim} tokens (--cmax={cmax})").into());
         }
         let m = gpu.module(tok_cubin)?;
         Ok(Self {
@@ -285,7 +300,8 @@ pub struct Qwen2 {
     pub weight_bytes: usize,
     /// Dual Chunk Attention (None: RoPE normal en todas las posiciones).
     pub dca: Option<Dca>,
-    deq: Option<DevBuf>, // bf16 [n·k] máx., para las GEMM int4 con varias filas
+    deq: Option<DevBuf>, // bf16 [n·k] máx., reservado solo durante el prefill (int4 con varias filas)
+    deq_elems: usize,
     /// Caché KV completa [capa][NKV][Nmax][D] (None si todas las capas usan los dos niveles).
     pub cache_k: Option<DevBuf>,
     pub cache_v: Option<DevBuf>,
@@ -437,14 +453,10 @@ impl Qwen2 {
         if let Embed::Dev(b) = &embed {
             weight_bytes += b.bytes;
         }
-        // búfer bf16 de las GEMM int4 con varias filas (prefill): solo capas (el lm_head siempre va por GEMV de una
-        // fila) y como mucho DEQ_MAX elementos: las matrices mayores se descuantizan por franjas de filas
-        let max_q4 = layers.iter().flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd])
-            .filter(|w| matches!(w.lin, Lin::Q4 { .. })).map(|w| w.n * w.k).max();
-        let deq = match max_q4 {
-            Some(nk) if cmax > 1 => Some(gpu.alloc(nk.min(DEQ_MAX) * 2)?),
-            _ => None,
-        };
+        // tamaño del búfer bf16 de descuantización del prefill (solo capas; se reserva bajo demanda en prefill_with
+        // y se libera al terminar para devolver hasta 272 MB de VRAM al decode)
+        let deq_elems = layers.iter().flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd])
+            .filter(|w| matches!(w.lin, Lin::Q4 { .. })).map(|w| w.n * w.k).max().map(|nk| nk.min(DEQ_MAX)).unwrap_or(0);
         let m = gpu.module(model_cubin)?;
         let k = Kern {
             embed: m.func("embed_gather")?,
@@ -464,6 +476,7 @@ impl Qwen2 {
             promote: m.func("tier_promote")?,
             migrate: m.func("tier_migrate")?,
             kgroup: m.func("kgroup_put")?,
+            gather: m.func("gather_tiles")?,
             prefill_tc: m.func("attn_prefill_tc")?,
             gemv_q4: m.func("gemv_q4")?,
             dequant_q4: m.func("dequant_q4")?,
@@ -506,7 +519,7 @@ impl Qwen2 {
                 b
             },
             x: gpu.alloc(cmax * h * 4)?,
-            xn: gpu.alloc(cmax * i_sz.max(h) * 2)?,
+            xn: gpu.alloc(cmax * h * 2)?,
             qkv: gpu.alloc(cmax * dm.qkv() * 4)?,
             qrot: gpu.alloc(3 * cmax * nq * d * 4)?, // 3 variantes de q con Dual Chunk Attention
             attn_o: gpu.alloc(cmax * nq * d * 2)?,
@@ -533,7 +546,8 @@ impl Qwen2 {
             layers,
             weight_bytes,
             dca: None,
-            deq,
+            deq: None,
+            deq_elems,
             nmax,
             att: 1.0,
             cmax,
@@ -562,6 +576,14 @@ impl Qwen2 {
         }
         self.dca = Some(Dca { l, cs, orig });
         self.graph = None;
+        Ok(())
+    }
+
+    /// Reserva el búfer temporal de descuantización bf16 para el prefill int4 (si hace falta).
+    pub(super) fn ensure_deq(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.deq.is_none() && self.deq_elems > 0 && self.cmax > 1 {
+            self.deq = Some(gpu.alloc(self.deq_elems * 2)?);
+        }
         Ok(())
     }
 
@@ -733,7 +755,7 @@ impl Qwen2 {
                         let u0 = li * nkv;
                         let n_far = local0 - e.sink;
                         let nb = n_far / e.block;
-                        k = e.k_for(nb).min(ix.kmax);
+                        k = e.k_for_layer(l, nb).min(ix.kmax);
                         let (st_w1, st_mu) = ((dm.dpsi() * 256) as i64, dm.dpsi() as i64);
                         let (nf_i, ld, nb_i, k_i) = (n_far as i32, self.nmax as i64, nb as i32, k as i32);
                         unsafe {
@@ -861,6 +883,14 @@ impl Qwen2 {
         self.stream.sync()?;
         self.side.sync()?;
         htod(ix.carry.ptr, v)
+    }
+
+    /// Bytes de la tabla de embeddings residentes en RAM normal (0 si vive en VRAM).
+    pub fn embed_ram_bytes(&self) -> usize {
+        match &self.embed {
+            Embed::Dev(_) => 0,
+            Embed::Host { data, .. } => data.len(),
+        }
     }
 
     /// Logits del último forward (f32, vocabulario completo).

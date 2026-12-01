@@ -1,10 +1,10 @@
 //! B4 — Atención dispersa en CPU: K bloques aleatorios de un arena de varios GB (≫ L3), fp16 e int8,
 //! hilos fijados a núcleos físicos, páginas normales y (si el SO lo permite) páginas grandes.
 use crate::cpu_attn::{attend, max_rel_err, reference, tile_f16_elems, tile_i8_bytes, Kv, QHead, D, G};
-use crate::pool::{chunk, Pool};
 use crate::sys::{cpus_for, BigBuf};
 use crate::util::{gib, stats, Csv, Rng, SyncPtr};
 use raycull_cuda::Result;
+use raycull_engine::pool::{chunk, Pool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -38,7 +38,7 @@ impl Dt {
 
 /// Rellena el arena en paralelo. f16: valores ±[0.5,1). i8: bytes cuyo reinterpretado como f32
 /// (escalas) es finito y pequeño, válido para cualquier tamaño de bloque S.
-fn fill(pool: &Pool, buf: &BigBuf, dt: Dt) {
+fn fill(pool: &mut Pool, buf: &BigBuf, dt: Dt) {
     let p = SyncPtr(buf.ptr);
     let n = buf.bytes;
     let t = pool.n;
@@ -87,7 +87,7 @@ struct Cfg {
 }
 
 /// Mide un paso (B flujos × H cabezas, K bloques cada uno). Devuelve (stats µs, bytes por paso).
-fn measure(pool: &Pool, base: *const u8, tokens: usize, c: &Cfg, qs: &[QHead], reps: usize) -> (crate::util::Stats, usize) {
+fn measure(pool: &mut Pool, base: *const u8, tokens: usize, c: &Cfg, qs: &[QHead], reps: usize) -> (crate::util::Stats, usize) {
     let nsel = c.ktok / c.s;
     let nblocks = tokens / c.s;
     let warm = 3;
@@ -177,18 +177,18 @@ pub fn run(quick: bool, arena_gb: f64) -> Result<()> {
     };
 
     {
-        let pool = Pool::new(&cpus_for(8));
+        let mut pool = Pool::new(&cpus_for(8));
         for dt in [Dt::F16, Dt::I8] {
             let buf = BigBuf::normal(tokens * dt.bytes_per_token())?;
             let t0 = Instant::now();
-            fill(&pool, &buf, dt);
+            fill(&mut pool, &buf, dt);
             println!("arena {} rellenado en {:.2} s", dt.name(), t0.elapsed().as_secs_f64());
             validate(buf.ptr, tokens, dt, &qs)?;
             hdr();
             for &(s, ktok) in &shapes {
                 for &b in &bs {
                     let c = Cfg { dt, s, ktok, b };
-                    let (st, bytes) = measure(&pool, buf.ptr, tokens, &c, &qs, reps);
+                    let (st, bytes) = measure(&mut pool, buf.ptr, tokens, &c, &qs, reps);
                     print_row(&mut csv, &c, 8, false, &st, bytes);
                 }
             }
@@ -199,15 +199,15 @@ pub fn run(quick: bool, arena_gb: f64) -> Result<()> {
     println!("-- escalado con hilos (f16, S=64, K·S=2048, B=8) --");
     let buf = BigBuf::normal(tokens * Dt::F16.bytes_per_token())?;
     {
-        let pool = Pool::new(&cpus_for(16));
-        fill(&pool, &buf, Dt::F16);
+        let mut pool = Pool::new(&cpus_for(16));
+        fill(&mut pool, &buf, Dt::F16);
     }
     hdr();
     let threads_list: &[usize] = if quick { &[4, 8, 16] } else { &[1, 2, 4, 6, 8, 16] };
     for &t in threads_list {
-        let pool = Pool::new(&cpus_for(t));
+        let mut pool = Pool::new(&cpus_for(t));
         let c = Cfg { dt: Dt::F16, s: 64, ktok: 2048, b: 8 };
-        let (st, bytes) = measure(&pool, buf.ptr, tokens, &c, &qs, reps);
+        let (st, bytes) = measure(&mut pool, buf.ptr, tokens, &c, &qs, reps);
         print_row(&mut csv, &c, t, false, &st, bytes);
     }
     drop(buf);
@@ -216,12 +216,12 @@ pub fn run(quick: bool, arena_gb: f64) -> Result<()> {
     println!("-- páginas grandes (f16, S=64, K·S=2048) --");
     match BigBuf::large(tokens * Dt::F16.bytes_per_token()) {
         Ok(buf) => {
-            let pool = Pool::new(&cpus_for(8));
-            fill(&pool, &buf, Dt::F16);
+            let mut pool = Pool::new(&cpus_for(8));
+            fill(&mut pool, &buf, Dt::F16);
             hdr();
             for &b in &bs {
                 let c = Cfg { dt: Dt::F16, s: 64, ktok: 2048, b };
-                let (st, bytes) = measure(&pool, buf.ptr, tokens, &c, &qs, reps);
+                let (st, bytes) = measure(&mut pool, buf.ptr, tokens, &c, &qs, reps);
                 print_row(&mut csv, &c, 8, true, &st, bytes);
             }
         }

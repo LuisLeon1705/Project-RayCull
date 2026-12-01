@@ -2,7 +2,7 @@
 //! En Windows localiza cl.exe con el crate `cc` y se lo pasa a nvcc vía `-ccbin`.
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: &[&str] = &["misc", "ping", "attn", "tokidx", "model"];
+const KERNELS: &[&str] = &["misc", "ping", "attn", "tokidx_bench", "tokidx", "model"];
 
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-changed=kernels/common.cuh");
     println!("cargo:rerun-if-changed=kernels/step.cuh");
+    println!("cargo:rerun-if-changed=kernels/tokidx_common.cuh");
 
     let target = env::var("TARGET").unwrap();
     let cl = if target.contains("msvc") {
@@ -25,12 +26,15 @@ fn main() {
         None
     };
 
-    // (núcleo, nombre, definiciones): model y tokidx se compilan para cada geometría de cabeza
+    // (núcleo, nombre, definiciones): model y tokidx se compilan para cada geometría de cabeza;
+    // tokidx_bench se compila una sola vez para raycull-bench.
     let mut jobs: Vec<(&str, String, Vec<&str>)> = KERNELS.iter().map(|k| (*k, k.to_string(), vec![])).collect();
+    // índice d=32 para D=64 (0.5B)
+    jobs.push(("tokidx", "tokidx_i32".into(), vec!["-DDIDX=32"]));
     for k in ["model", "tokidx"] {
         jobs.push((k, format!("{k}_d128"), vec!["-DHD=128", "-DNQ=28", "-DNKV=4"]));
     }
-    // índice de dimensión 32 (7B)
+    // índice d=32 para D=128 (7B)
     jobs.push(("tokidx", "tokidx_d128_i32".into(), vec!["-DHD=128", "-DNQ=28", "-DNKV=4", "-DDIDX=32"]));
     for (k, name, defs) in jobs {
         let src = PathBuf::from("kernels").join(format!("{k}.cu"));

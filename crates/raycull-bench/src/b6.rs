@@ -265,7 +265,7 @@ fn time_dev(e0: &Event, e1: &Event, s: &Stream, reps: usize, mut f: impl FnMut()
 
 pub fn run(gpu: &Gpu, quick: bool) -> Result<()> {
     println!("\n== B6 · Índice por token (puntuación + máx. por bloque S={S} + top-K exacto) ==");
-    let m = gpu.module(TOKIDX_CUBIN)?;
+    let m = gpu.module(TOKIDX_BENCH_CUBIN)?;
     let misc = gpu.module(MISC_CUBIN)?;
     let kn = Kern {
         fill_i8: m.func("fill_i8")?,

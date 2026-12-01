@@ -10,6 +10,7 @@ type Job = dyn Fn(usize) + Sync;
 struct Shared {
     gen: AtomicU64,
     done: AtomicUsize,
+    panicked: AtomicBool,
     stop: AtomicBool,
     job: UnsafeCell<Option<*const Job>>,
 }
@@ -25,9 +26,11 @@ pub struct Pool {
 impl Pool {
     /// Un trabajador por procesador lógico de `cpus` (el índice de trabajador es la posición).
     pub fn new(cpus: &[usize]) -> Self {
+        assert!(!cpus.is_empty(), "el pool necesita al menos un trabajador");
         let shared = Arc::new(Shared {
             gen: AtomicU64::new(0),
             done: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             job: UnsafeCell::new(None),
         });
@@ -58,7 +61,9 @@ impl Pool {
                             }
                         }
                         let job = unsafe { (*sh.job.get()).unwrap() };
-                        unsafe { (*job)(wid) };
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job)(wid) })).is_err() {
+                            sh.panicked.store(true, Ordering::Release);
+                        }
                         sh.done.fetch_add(1, Ordering::AcqRel);
                     }
                 })
@@ -68,10 +73,12 @@ impl Pool {
     }
 
     /// Ejecuta `f(worker_id)` en todos los trabajadores y espera a que terminen.
-    pub fn run<F: Fn(usize) + Sync>(&self, f: &F) {
+    /// Requiere `&mut self` para evitar carreras sobre el slot de trabajo compartido.
+    pub fn run<F: Fn(usize) + Sync>(&mut self, f: &F) {
         let p: *const (dyn Fn(usize) + Sync + '_) = f;
-        // Seguro: `run` no vuelve hasta que todos los trabajadores han terminado con `f`.
+        // Seguro: `&mut self` garantiza exclusión mutua y `run` no vuelve hasta que todos los trabajadores terminan.
         let p: *const Job = unsafe { std::mem::transmute(p) };
+        self.shared.panicked.store(false, Ordering::Relaxed);
         unsafe { *self.shared.job.get() = Some(p) };
         self.shared.done.store(0, Ordering::Release);
         self.shared.gen.fetch_add(1, Ordering::AcqRel);
@@ -86,6 +93,8 @@ impl Pool {
                 std::thread::yield_now();
             }
         }
+        unsafe { *self.shared.job.get() = None };
+        assert!(!self.shared.panicked.load(Ordering::Acquire), "un trabajador del pool falló con panic");
     }
 }
 
@@ -109,10 +118,45 @@ pub fn chunk(w: usize, t: usize, n: usize, align: usize) -> (usize, usize) {
 /// Fija el hilo actual a un procesador lógico.
 pub fn pin_current_thread(cpu: usize) {
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
-        SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu);
+    if cpu < usize::BITS as usize {
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+            SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu);
+        }
     }
     #[cfg(not(windows))]
     let _ = cpu;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pool_runs_and_recovers_from_worker_panic() {
+        let mut pool = Pool::new(&[0, 1]);
+        let sum = AtomicUsize::new(0);
+        pool.run(&|w| {
+            sum.fetch_add(w + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 3);
+
+        // Un panic en un trabajador no debe colgar al coordinador y debe propagarse limpiamente.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(&|w| {
+                if w == 1 {
+                    panic!("fallo controlado en worker");
+                }
+            });
+        }));
+        assert!(r.is_err());
+
+        // Tras propagar el panic, el pool sigue operativo para trabajos posteriores.
+        let ok = AtomicUsize::new(0);
+        pool.run(&|_| {
+            ok.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(ok.load(Ordering::Relaxed), 2);
+    }
 }

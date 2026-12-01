@@ -128,8 +128,7 @@ pub struct EngineConfig {
     pub top_blocks: usize,
     /// Presupuesto fijo de bloques lejanos por tesela de 64 consultas en el prefill disperso (0 = fracción).
     pub prefill_top_blocks: usize,
-    /// Presupuestos por capa (vacío o 0 = el global). Con presupuestos por capa, `top_blocks` /
-    /// `prefill_top_blocks` deben ser el máximo (dimensionan los búferes); ver `set_layer_budget`.
+    /// Presupuestos por capa (vacío o 0 = usar el presupuesto global / fracción `keep`). Ver `set_layer_budget`.
     pub layer_top_blocks: Vec<usize>,
     pub layer_prefill_top_blocks: Vec<usize>,
     /// Dimensión y bits del índice por token.
@@ -148,6 +147,13 @@ impl EngineConfig {
         k.min(nb)
     }
 
+    /// Bloques lejanos elegidos por la capa `l` con `nb` candidatos.
+    pub fn k_for_layer(&self, l: usize, nb: usize) -> usize {
+        let kl = self.k_layer(l);
+        let k = if kl > 0 { kl } else { ((nb as f64 * self.keep).round() as usize).max(1) };
+        k.min(nb)
+    }
+
     /// Presupuesto de decode de la capa `l` (0 = fracción `keep`).
     pub fn k_layer(&self, l: usize) -> usize {
         self.layer_top_blocks.get(l).copied().filter(|&k| k > 0).unwrap_or(self.top_blocks)
@@ -158,33 +164,42 @@ impl EngineConfig {
         self.layer_prefill_top_blocks.get(l).copied().filter(|&k| k > 0).unwrap_or(self.prefill_top_blocks)
     }
 
-    /// Fija `k` bloques en las capas `layers` (decode y/o prefill) y sube el global al máximo para los búferes.
+    /// Fija `k` bloques en las capas `layers` (decode o prefill) sin alterar el presupuesto base global.
     pub fn set_layer_budget(&mut self, layers: std::ops::RangeInclusive<usize>, k: usize, prefill: bool) {
         let n = self.layers.len();
-        let (glob, v) = if prefill {
-            (self.prefill_top_blocks, &mut self.layer_prefill_top_blocks)
-        } else {
-            (self.top_blocks, &mut self.layer_top_blocks)
-        };
+        let v = if prefill { &mut self.layer_prefill_top_blocks } else { &mut self.layer_top_blocks };
         if v.len() != n {
-            *v = vec![glob; n];
+            *v = vec![0; n];
         }
         for l in layers {
             if l < n {
                 v[l] = k;
             }
         }
-        let mx = v.iter().copied().max().unwrap_or(0);
-        if prefill {
-            self.prefill_top_blocks = self.prefill_top_blocks.max(mx);
-        } else {
-            self.top_blocks = self.top_blocks.max(mx);
-        }
     }
 
     /// Máximo de bloques elegidos por cabeza para una caché de `nmax` tokens (tamaño de los búferes de selección).
     pub fn kmax_for(&self, nmax: usize) -> usize {
-        (if self.top_blocks > 0 { self.top_blocks } else { ((nmax / 16) as f64 * self.keep).ceil() as usize }) + 2
+        let nbmax = (nmax / 16).max(1);
+        let fixed_max = self.top_blocks.max(self.layer_top_blocks.iter().copied().max().unwrap_or(0));
+        let need = if self.top_blocks > 0 {
+            fixed_max
+        } else {
+            (((nmax / 16) as f64 * self.keep).ceil() as usize).max(fixed_max)
+        };
+        (need + 2).min(nbmax).max(1)
+    }
+
+    /// Máximo de bloques por tesela de 64 consultas en el prefill disperso para una caché de `nmax` tokens.
+    pub fn prefill_kmax_for(&self, nmax: usize, pkeep: f64) -> usize {
+        let nbmax = (nmax / 16).max(1);
+        let fixed_max = self.prefill_top_blocks.max(self.layer_prefill_top_blocks.iter().copied().max().unwrap_or(0));
+        let need = if self.prefill_top_blocks > 0 {
+            fixed_max
+        } else {
+            ((nbmax as f64 * pkeep).ceil() as usize).max(fixed_max)
+        };
+        (need + 2).min(nbmax).max(1)
     }
 
     pub fn preset(p: Preset, n_layers: usize, memory_layers: &[usize]) -> Self {
@@ -268,5 +283,33 @@ mod tests {
         assert_eq!(s.validate(&m, false, &mem).1.len(), 21);
         assert_eq!(r.index_bytes_per_token_head(), 10);
         assert_eq!(m.kv_bytes_per_token_layer(), 512);
+    }
+
+    #[test]
+    fn layer_budget_and_kmax_clamp() {
+        let mut s = EngineConfig::preset(Preset::SparseAll, 28, &[]);
+        // base 0 (fracción keep): fijar presupuesto en capas 8..=22 no debe sobreescribir top_blocks ni otras capas
+        s.set_layer_budget(8..=22, 256, false);
+        assert_eq!(s.top_blocks, 0);
+        assert_eq!(s.k_layer(0), 0);
+        assert_eq!(s.k_layer(8), 256);
+        assert_eq!(s.k_layer(22), 256);
+        assert_eq!(s.k_layer(27), 0);
+        // kmax_for debe cubrir 256+2 cuando nmax es grande y acotarse a nmax/16 cuando nmax es pequeño
+        assert_eq!(s.kmax_for(1_048_576), (((1_048_576 / 16) as f64 * 0.05).ceil() as usize + 2));
+        assert_eq!(s.kmax_for(1024), 64);
+        // con presupuesto base fijo
+        s.top_blocks = 128;
+        assert_eq!(s.k_layer(0), 128);
+        assert_eq!(s.k_layer(10), 256);
+        assert_eq!(s.kmax_for(1_048_576), 258);
+        assert_eq!(s.kmax_for(1024), 64);
+        // lo mismo para prefill
+        s.set_layer_budget(14..=20, 512, true);
+        assert_eq!(s.prefill_top_blocks, 0);
+        assert_eq!(s.pk_layer(0), 0);
+        assert_eq!(s.pk_layer(15), 512);
+        assert_eq!(s.prefill_kmax_for(16384, 0.05), 514);
+        assert_eq!(s.prefill_kmax_for(1024, 0.05), 64);
     }
 }

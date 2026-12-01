@@ -1,8 +1,8 @@
 //! B1 — Ancho de banda real de la DDR4 (lectura, triada STREAM y triada con stores no temporales).
-use crate::pool::{chunk, Pool};
 use crate::sys::{cpus_for, BigBuf};
 use crate::util::{stats, Csv, SyncPtr};
 use raycull_cuda::Result;
+use raycull_engine::pool::{chunk, Pool};
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -51,7 +51,7 @@ pub fn run(quick: bool) -> Result<()> {
     let c = BigBuf::normal(n * 4)?;
     let (pa, pb, pc) = (SyncPtr(a.ptr as *mut f32), SyncPtr(b.ptr as *mut f32), SyncPtr(c.ptr as *mut f32));
     {
-        let pool = Pool::new(&cpus_for(16));
+        let mut pool = Pool::new(&cpus_for(16));
         pool.run(&|w| {
             let (s, e) = chunk(w, 16, n, 64);
             for i in s..e {
@@ -68,7 +68,7 @@ pub fn run(quick: bool) -> Result<()> {
     println!("{:<10} {:>7} {:>12} {:>12}", "kernel", "hilos", "GB/s mejor", "GB/s mediana");
     let reps = if quick { 3 } else { 7 };
     for &t in &[1usize, 2, 4, 6, 8, 16] {
-        let pool = Pool::new(&cpus_for(t));
+        let mut pool = Pool::new(&cpus_for(t));
         for kernel in ["read", "triad", "triad_nt"] {
             let mut v = Vec::new();
             for _ in 0..reps + 1 {

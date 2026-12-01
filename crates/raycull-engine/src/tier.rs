@@ -245,6 +245,11 @@ impl Tier {
         self.kv.bytes + self.hot8.bytes + self.hsc.bytes + self.blk2slot.bytes
     }
 
+    /// Bytes totales de RAM bloqueada (pinned) del nivel: arena + estadísticas K + buzón.
+    pub fn pinned_bytes(&self) -> usize {
+        self.arena.bytes + self.kst.bytes + self.req.bytes + self.resp.bytes + self.flags.bytes
+    }
+
     /// Caché caliente int8 de la capa `ti`: (K, V, escalas K, escalas V).
     pub fn hot_ptrs(&self, ti: usize) -> (u64, u64, u64, u64) {
         let per = self.nkv * self.hrows;
@@ -461,14 +466,31 @@ impl WorkerCtx {
     }
 
     fn run<const D: usize>(self) {
-        // hilo principal en el núcleo físico 0, coordinador en el 1, un trabajador por núcleo 2..7
-        crate::pool::pin_current_thread(2);
-        let cpus: Vec<usize> = (0..self.threads).map(|i| 4 + 2 * i).filter(|&c| c < 16).collect();
-        let pool = Pool::new(&cpus);
+        // hilo principal en el núcleo físico 0, coordinador en el 1, trabajadores en núcleos físicos 2.. y luego SMT
+        let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        crate::pool::pin_current_thread(2.min(avail.saturating_sub(1)));
+        let want = self.threads.max(1).min(avail);
+        let mut cpus = Vec::with_capacity(want);
+        for c in (4..avail).step_by(2) {
+            if cpus.len() == want { break; }
+            cpus.push(c);
+        }
+        for c in (5..avail).step_by(2) {
+            if cpus.len() == want { break; }
+            cpus.push(c);
+        }
+        for c in [3usize, 1, 0, 2] {
+            if cpus.len() == want { break; }
+            if c < avail && !cpus.contains(&c) {
+                cpus.push(c);
+            }
+        }
+        let mut pool = Pool::new(&cpus);
         let mut hot: Vec<HotCache> = (0..self.nu).map(|_| HotCache::new(self.slots, self.nbmax)).collect();
         let mut states: Vec<Vec<PState<D>>> = vec![vec![PState::new(); self.nkv]; pool.n];
         let mut items: Vec<(u8, u32)> = Vec::new();
         let mut plans: Vec<StepPlan> = (0..self.nkv).map(|_| StepPlan::default()).collect();
+        let mut q: Vec<Vec<[[f32; D]; G]>> = vec![vec![[[0f32; D]; G]; self.nkv]; self.nqv];
         let flags = self.flags as *mut u32;
         let mut last = 0u32;
         loop {
@@ -482,7 +504,7 @@ impl WorkerCtx {
                 }
                 fence(Ordering::Acquire);
                 let t0 = Instant::now();
-                self.layer::<D>(ti, &mut hot, &pool, &mut states, &mut items, &mut plans);
+                self.layer::<D>(ti, &mut hot, &mut pool, &mut states, &mut items, &mut plans, &mut q);
                 fence(Ordering::Release);
                 unsafe { std::ptr::write_volatile(flags.add(ti * 32 + 16), seq) };
                 self.stats.cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -491,8 +513,9 @@ impl WorkerCtx {
         }
     }
 
-    fn layer<const D: usize>(&self, ti: usize, hot: &mut [HotCache], pool: &Pool, states: &mut [Vec<PState<D>>],
-                             items: &mut Vec<(u8, u32)>, plans: &mut [StepPlan]) {
+    #[allow(clippy::too_many_arguments)]
+    fn layer<const D: usize>(&self, ti: usize, hot: &mut [HotCache], pool: &mut Pool, states: &mut [Vec<PState<D>>],
+                             items: &mut Vec<(u8, u32)>, plans: &mut [StepPlan], q: &mut [Vec<[[f32; D]; G]>]) {
         let (nq, nkv, tile) = (self.nq, self.nkv, self.tile);
         let tp = Instant::now();
         let reqf = (self.req + ti * self.req_stride) as *const f32;
@@ -501,7 +524,6 @@ impl WorkerCtx {
         let tq = unsafe { std::ptr::read_volatile(reqi.add(1)) } as usize;
         let nqv = self.nqv;
         // q[variante][cabeza KV]: con Dual Chunk Attention la variante depende de la región del bloque
-        let mut q = vec![vec![[[0f32; D]; G]; nkv]; nqv];
         let sc = 1.0 / (D as f32).sqrt();
         for (v, qv) in q.iter_mut().enumerate() {
             for h in 0..nq {
@@ -513,16 +535,16 @@ impl WorkerCtx {
         let respf = (self.resp + ti * self.resp_stride) as *mut f32;
         let promo = unsafe { respf.add(self.resp_part) } as *mut i32;
         items.clear();
-        // planificación de las cabezas KV en paralelo (cachés independientes)
+        // planificación de las cabezas KV en paralelo (cachés independientes; cubre todas las cabezas aunque pool.n < nkv)
         {
             let hp = SyncPtr(hot.as_mut_ptr());
             let pp = SyncPtr(plans.as_mut_ptr());
-            let (kmax, pmax) = (self.kmax, self.promote_max);
+            let (kmax, pmax, nth) = (self.kmax, self.promote_max, pool.n);
             let rq = reqi as usize;
             pool.run(&|w| {
-                if w < nkv {
-                    let sel = unsafe { std::slice::from_raw_parts((rq as *const i32).add(REQ_HDR + nqv * nq * D + w * kmax) as *const u32, k) };
-                    unsafe { (*hp.get().add(ti * nkv + w)).plan_into(sel, pmax, &mut *pp.get().add(w)) };
+                for g in (w..nkv).step_by(nth) {
+                    let sel = unsafe { std::slice::from_raw_parts((rq as *const i32).add(REQ_HDR + nqv * nq * D + g * kmax) as *const u32, k) };
+                    unsafe { (*hp.get().add(ti * nkv + g)).plan_into(sel, pmax, &mut *pp.get().add(g)) };
                 }
             });
         }
@@ -566,10 +588,10 @@ impl WorkerCtx {
                 if dca_l == 0 {
                     return 0;
                 }
-                let d = tq / dca_l - (sink + 16 * blk as usize) / dca_l;
+                let d = (tq / dca_l).saturating_sub((sink + 16 * blk as usize) / dca_l);
                 d.min(2)
             };
-            let qr = &q;
+            let qr = &*q;
             pool.run(&|w| {
                 let s = unsafe { &mut *st.get().add(w) };
                 for x in s.iter_mut() {
@@ -924,6 +946,170 @@ mod tests {
         tq_unrotate(3, &mut x);
         for (a, b) in x.iter().zip(&y0) {
             assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn worker_layer_plans_all_heads_when_threads_lt_nkv() {
+        // Verifica WorkerCtx::layer con threads = 1 y 2 < nkv = 4 en 2 capas consecutivas:
+        // ninguna cabeza KV queda sin planificar ni reutiliza planes obsoletos de la capa previa.
+        const D: usize = 128;
+        let (nt, nkv, nq) = (2usize, 4usize, 4 * G);
+        let nu = nt * nkv;
+        let tile = tile_bytes(D);
+        let kstb = kst_bytes(D);
+        let (sink, slots, nbmax, kmax, promote_max) = (64usize, 4usize, 32usize, 6usize, 2usize);
+        let sinkb = sink / 16;
+        let nblk_abs = sinkb + nbmax;
+        let nqv = 1usize;
+        let resp_part = (nq * (2 + D)).next_multiple_of(64);
+        let req_stride = ((REQ_HDR + nqv * nq * D + nkv * kmax) * 4).next_multiple_of(256);
+        let resp_stride = ((resp_part + 4 + 4 * nkv * promote_max) * 4).next_multiple_of(256);
+
+        let mut arena = vec![0u8; nblk_abs * nu * tile];
+        let mut kst = vec![0u8; (nblk_abs.div_ceil(4) + 1) * nu * kstb];
+        let mut req = vec![0u8; nt * req_stride];
+        let mut resp = vec![0u8; nt * resp_stride];
+        let flags = vec![0u8; nt * 128];
+
+        // Rellena 2 grupos completos (bloques lejanos 0..8 -> bloques absolutos 4..12) para todas las unidades.
+        let mut x = 19u32;
+        let mut rng = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % 2000) as f32 / 1000.0 - 1.0
+        };
+        let mut rec_k = vec![vec![vec![0f32; D]; 8 * 16]; nu];
+        let mut rec_v = vec![vec![vec![0f32; D]; 8 * 16]; nu];
+        for u in 0..nu {
+            for grp in 0..2 {
+                let raw_k: Vec<Vec<f32>> = (0..KGRP).map(|_| (0..D).map(|_| rng()).collect()).collect();
+                let mut gtiles = vec![0u8; 4 * tile];
+                let mut gst = vec![0u8; kstb];
+                let rk = encode_kgroup::<D>(&raw_k, &mut gtiles, tile, &mut gst);
+                let ab_base = sinkb + grp * 4;
+                let g_abs = ab_base / 4;
+                kst[(g_abs * nu + u) * kstb..(g_abs * nu + u + 1) * kstb].copy_from_slice(&gst);
+                for b in 0..4 {
+                    let ab = ab_base + b;
+                    let td = &mut arena[(ab * nu + u) * tile..(ab * nu + u + 1) * tile];
+                    td[..16 * (D / 2)].copy_from_slice(&gtiles[b * tile..b * tile + 16 * (D / 2)]);
+                    for tt in 0..16 {
+                        let tok = grp * KGRP + b * 16 + tt;
+                        rec_k[u][tok] = rk[b * 16 + tt].clone();
+                        let v_orig: Vec<f32> = (0..D).map(|_| rng()).collect();
+                        let qb3 = 3 * D / 8;
+                        let off = 16 * (D / 2) + tt * qb3;
+                        let sc = encode(u, &v_orig, &mut td[off..off + qb3]);
+                        let so = 16 * (D / 2) + 16 * qb3 + 2 * tt;
+                        td[so..so + 2].copy_from_slice(&half::f16::from_f32(sc).to_le_bytes());
+                        let mut y: Vec<f32> = (0..D)
+                            .map(|i| {
+                                let g8 = i / 8;
+                                let w = u32::from_le_bytes([td[off + 3 * g8], td[off + 3 * g8 + 1], td[off + 3 * g8 + 2], 0]);
+                                TQ_LEVELS[((w >> (3 * (i % 8))) & 7) as usize] * sc
+                            })
+                            .collect();
+                        tq_unrotate(u, &mut y);
+                        rec_v[u][tok] = y;
+                    }
+                }
+            }
+        }
+
+        // Selecciones distintas por capa y cabeza KV (k = 3 bloques por cabeza)
+        let sels: [[[u32; 3]; 4]; 2] = [
+            [[0, 1, 2], [1, 2, 3], [2, 3, 4], [3, 4, 5]],
+            [[4, 5, 6], [5, 6, 7], [0, 6, 7], [1, 5, 7]],
+        ];
+        let mut q_raw = vec![vec![0f32; nq * D]; nt];
+        for ti in 0..nt {
+            for v in q_raw[ti].iter_mut() {
+                *v = rng();
+            }
+            let base = unsafe { req.as_mut_ptr().add(ti * req_stride) };
+            let reqi = base as *mut i32;
+            let reqf = base as *mut f32;
+            unsafe {
+                *reqi = 3; // k
+                *reqi.add(1) = 255; // tq
+                *reqi.add(2) = 1; // nqv
+                std::ptr::copy_nonoverlapping(q_raw[ti].as_ptr(), reqf.add(REQ_HDR), nq * D);
+                for g in 0..nkv {
+                    for (j, &b) in sels[ti][g].iter().enumerate() {
+                        *reqi.add(REQ_HDR + nq * D + g * kmax + j) = b as i32;
+                    }
+                }
+            }
+        }
+
+        for nth in [1usize, 2usize] {
+            let ctx = WorkerCtx {
+                nt, nu, d: D, nq, nkv, tile, resp_part, nqv, dca_l: 0, sink, sinkb, slots, nbmax, kmax, promote_max,
+                threads: nth,
+                arena: arena.as_ptr() as usize,
+                kst: kst.as_ptr() as usize,
+                req: req.as_ptr() as usize,
+                resp: resp.as_mut_ptr() as usize,
+                flags: flags.as_ptr() as usize,
+                req_stride, resp_stride,
+                stats: Arc::new(TierStats::default()),
+                stop: Arc::new(AtomicBool::new(false)),
+            };
+            let cpus: Vec<usize> = (0..nth).collect();
+            let mut pool = Pool::new(&cpus);
+            let mut hot: Vec<HotCache> = (0..nu).map(|_| HotCache::new(slots, nbmax)).collect();
+            let mut states: Vec<Vec<PState<D>>> = vec![vec![PState::new(); nkv]; pool.n];
+            let mut items: Vec<(u8, u32)> = Vec::new();
+            let mut plans: Vec<StepPlan> = (0..nkv).map(|_| StepPlan::default()).collect();
+            let mut qbuf = vec![vec![[[0f32; D]; G]; nkv]; nqv];
+
+            for ti in 0..nt {
+                ctx.layer::<D>(ti, &mut hot, &mut pool, &mut states, &mut items, &mut plans, &mut qbuf);
+                // Todas las cabezas KV (incluidas g >= nth) deben haberse planificado con la selección de esta capa
+                for g in 0..nkv {
+                    let got_all: Vec<u32> = plans[g].fetch.iter().map(|x| x.0).chain(plans[g].cpu.iter().copied()).collect();
+                    assert_eq!(got_all, sels[ti][g], "nth={nth} ti={ti} g={g}: selección incorrecta/obsoleta");
+                    assert_eq!(plans[g].fetch.len(), promote_max);
+                    assert_eq!(plans[g].cpu.len(), 3 - promote_max);
+                }
+                // Verifica la salida numérica (m, l, acc/l) de las 28 cabezas Q frente a referencia f64
+                let respf = unsafe { resp.as_ptr().add(ti * resp_stride) as *const f32 };
+                let promo = unsafe { respf.add(resp_part) as *const i32 };
+                assert_eq!(unsafe { *promo } as usize, nkv * promote_max);
+                let sc = 1.0 / (D as f64).sqrt();
+                for g in 0..nkv {
+                    let u = ti * nkv + g;
+                    for j in 0..G {
+                        let h = g * G + j;
+                        let qh: Vec<f64> = (0..D).map(|d| q_raw[ti][h * D + d] as f64 * sc).collect();
+                        let mut scores = Vec::new();
+                        let mut vs = Vec::new();
+                        for &b in &sels[ti][g] {
+                            for tt in 0..16 {
+                                let tok = b as usize * 16 + tt;
+                                scores.push((0..D).map(|d| qh[d] * rec_k[u][tok][d] as f64).sum::<f64>());
+                                vs.push(&rec_v[u][tok]);
+                            }
+                        }
+                        let m_ref = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let ws: Vec<f64> = scores.iter().map(|s| (s - m_ref).exp()).collect();
+                        let l_ref: f64 = ws.iter().sum();
+                        let o_ref: Vec<f64> = (0..D)
+                            .map(|d| vs.iter().zip(&ws).map(|(v, w)| v[d] as f64 * w).sum::<f64>() / l_ref)
+                            .collect();
+                        let o_ptr = unsafe { respf.add(h * (2 + D)) };
+                        let (m_got, l_got) = unsafe { (*o_ptr, *o_ptr.add(1)) };
+                        assert!((m_got as f64 - m_ref).abs() < 2e-3 * (1.0 + m_ref.abs()), "m {m_got} vs {m_ref}");
+                        assert!((l_got as f64 - l_ref).abs() / l_ref < 2e-3, "l {l_got} vs {l_ref}");
+                        for d in 0..D {
+                            let got = unsafe { *o_ptr.add(2 + d) } as f64 / l_got as f64;
+                            assert!((got - o_ref[d]).abs() < 3e-3 * (1.0 + o_ref[d].abs()), "nth={nth} ti={ti} h={h} d={d}: {got} vs {}", o_ref[d]);
+                        }
+                    }
+                }
+            }
         }
     }
 }

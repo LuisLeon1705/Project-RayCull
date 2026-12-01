@@ -1,8 +1,6 @@
 // Kernels auxiliares: relleno de datos y micro-benchmarks de latencia PCIe (B2).
 #include "common.cuh"
 
-extern "C" __global__ void noop_kernel() {}
-
 // "La GPU produce el payload": out[i] = in[i] + seq (memoria de dispositivo).
 extern "C" __global__ void touch_kernel(const unsigned* __restrict__ in, unsigned* __restrict__ out,
                                         int n, unsigned seq) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "common.cuh"
 // Parámetros dinámicos de un paso de decode, en memoria de dispositivo. El grafo CUDA capturado es fijo
 // (punteros y rejillas); los kernels leen de aquí la posición, K, etc. Lo escribe `step_setup` al empezar
 // cada paso a partir de (token, pos, seq) en memoria host mapeada.
@@ -10,12 +11,11 @@ struct StepDyn {
     int local0;         // inicio de la región local (múltiplo de S)
     int nfar;           // local0 - sink
     int nb;             // bloques lejanos
-    int K;              // bloques elegidos por cabeza KV
-    int ntok_dense[2];  // t + 1 (una entrada por cabeza KV)
-    int err;            // 1 si un kernel agotó la espera al buzón
+    int K;              // bloques elegidos por cabeza KV (global)
     float qscale;       // temperatura de Dual Chunk Attention: max(1, 0,1·ln((t+1)/orig) + 1)
-    int pad[4];
+    int pad[7];
 };
+static_assert(sizeof(StepDyn) == 64, "StepDyn debe ocupar exactamente 64 bytes");
 
 // Geometría del modelo (se compila una variante por geometría: -DHD=64 -DNQ=14 -DNKV=2 o -DHD=128 -DNQ=28 -DNKV=4).
 #ifndef HD

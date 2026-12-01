@@ -8,10 +8,10 @@
 //!   raycull multineedle --file=py/data/long/multi_N_K_S.json [...]   una ingesta y una pregunta por aguja (rebobinando)
 //!   raycull bench [--ctx=a,b] [--configs=densa,sparse-all,tier] [--modes=legacy,graph] [--hot=32768]
 use raycull_cuda::{Gpu, Result};
-use raycull_engine::model::{PrefillMode, Qwen2, TokIndexGpu};
+use raycull_engine::model::{PrefillMode, Qwen2, TokIndexGpu, Q4_FILE};
 use raycull_engine::tier::TierCfg;
 use raycull_engine::{config::ModelConfig, plan, weights, EngineConfig, Preset, QWEN05_MEMORY_LAYERS};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn arg(args: &[String], key: &str) -> Option<String> {
     args.iter().find_map(|a| a.strip_prefix(&format!("--{key}=")).map(|s| s.to_string()))
@@ -61,9 +61,16 @@ fn apply_dca(args: &[String], q: &mut Qwen2, n_total: usize) -> raycull_cuda::Re
     Ok(on)
 }
 
-/// Tokens por trozo de prefill (--cmax; 2048 por defecto).
-fn cmax_arg(args: &[String]) -> usize {
-    arg(args, "cmax").and_then(|v| v.parse().ok()).unwrap_or(2048)
+/// Tokens por trozo de prefill (--cmax; 1024 por defecto con índice d=32, 2048 en otro caso).
+fn cmax_arg(args: &[String], use_index: bool) -> usize {
+    if let Some(v) = arg(args, "cmax").and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    if use_index && TokIndexGpu::peek_dim(&index_path(args)).unwrap_or(16) == 32 {
+        1024
+    } else {
+        2048
+    }
 }
 
 fn tier_cfg(args: &[String]) -> TierCfg {
@@ -105,6 +112,61 @@ fn read_ids(v: &serde_json::Value) -> Vec<u32> {
     v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
 }
 
+/// Capas de memoria por defecto para RetrofitMem3/VariantB: las sondadas en Qwen2.5-0.5B o 3 capas centrales.
+fn memory_layers_for(m: &ModelConfig) -> Vec<usize> {
+    if m.num_hidden_layers == 24 && m.hidden_size == 896 {
+        QWEN05_MEMORY_LAYERS.to_vec()
+    } else {
+        let mid = m.num_hidden_layers / 2;
+        vec![mid.saturating_sub(2), mid, (mid + 2).min(m.num_hidden_layers.saturating_sub(1))]
+    }
+}
+
+/// Bytes de pesos en VRAM para `raycull plan`: del fichero en disco (q4 descontando embed en RAM, o bf16)
+/// o estimados desde `config.json`.
+fn weight_bytes_for(m: &ModelConfig, dir: &Path) -> f64 {
+    let q4p = dir.join(Q4_FILE);
+    if let Ok(md) = std::fs::metadata(&q4p) {
+        let embed_bytes = (m.vocab_size * m.hidden_size * 2) as u64;
+        return md.len().saturating_sub(embed_bytes) as f64;
+    }
+    if let Ok(md) = std::fs::metadata(dir.join("model.safetensors")) {
+        return md.len() as f64;
+    }
+    // estimación en bf16 si no hay fichero único en disco
+    let (h, i, l, v, d, nq, nkv) = (
+        m.hidden_size as f64,
+        m.intermediate_size as f64,
+        m.num_hidden_layers as f64,
+        m.vocab_size as f64,
+        m.head_dim() as f64,
+        m.num_attention_heads as f64,
+        m.num_key_value_heads as f64,
+    );
+    let per_layer = h * (nq + 2.0 * nkv) * d + h * nq * d + 3.0 * h * i;
+    let emb = v * h * if m.tie_word_embeddings { 1.0 } else { 2.0 };
+    (l * per_layer + emb) * 2.0
+}
+
+/// Informe de RAM real: pinned (arena + kst + buzón) y, aparte, embedding en RAM normal si aplica.
+fn ram_report(q: &Qwen2) -> String {
+    let emb = q.embed_ram_bytes();
+    let base = match &q.tier {
+        Some(t) => format!(
+            "{:.2} GiB pinned (arena {:.2} + kst {:.2})",
+            gib(t.pinned_bytes() as f64),
+            gib(t.arena.bytes as f64),
+            gib(t.kst.bytes as f64)
+        ),
+        None => "0.00 GiB pinned".into(),
+    };
+    if emb > 0 {
+        format!("{base} + embed {:.2} GiB", gib(emb as f64))
+    } else {
+        base
+    }
+}
+
 fn gib(b: f64) -> f64 {
     b / (1u64 << 30) as f64
 }
@@ -121,6 +183,7 @@ fn real_main() -> Result<()> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("plan");
     let model_dir = arg(&args, "model").map(PathBuf::from).unwrap_or_else(default_model);
     let m = ModelConfig::load(&model_dir).unwrap_or_else(|_| ModelConfig::qwen25_05b());
+    let mem_layers = memory_layers_for(&m);
     match cmd {
         "plan" => {
             let flows: usize = arg(&args, "flows").and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -128,23 +191,32 @@ fn real_main() -> Result<()> {
                 Some(v) => vec![v.parse()?],
                 None => vec![16384, 65536, 131072, 262144, 1048576],
             };
-            let wbytes = 988e6;
-            println!("Modelo: {} capas, {} cabezas KV × {} dims; {} flujo(s); estimación por ancho de banda (B1–B6)",
-                m.num_hidden_layers, m.num_key_value_heads, m.head_dim(), flows);
+            let wbytes = weight_bytes_for(&m, &model_dir);
+            let idx_dim = arg(&args, "index")
+                .and_then(|p| TokIndexGpu::peek_dim(Path::new(&p)).ok())
+                .or_else(|| arg(&args, "index-dim").and_then(|v| v.parse().ok()))
+                .unwrap_or(16);
+            let hot_opt: Option<usize> = arg(&args, "hot").and_then(|v| v.parse().ok());
+            println!("Modelo: {} capas, {} cabezas KV × {} dims · pesos VRAM {:.2} GiB · índice d={idx_dim} · {} flujo(s) (tesela v4 + caché int8)",
+                m.num_hidden_layers, m.num_key_value_heads, m.head_dim(), gib(wbytes), flows);
             println!("{:<15} {:>8} {:>10} {:>10} {:>12} {:>10} {:>9}", "preset", "ctx", "VRAM GiB", "RAM GiB", "lectura/paso", "µs/paso", "tok/s");
             for &ctx in &ctxs {
                 let d = plan::dense_reference(&m, wbytes, ctx, flows);
                 println!("{:<15} {:>8} {:>10.2} {:>10.2} {:>10.0}MB {:>10.0} {:>9.0}", "densa", ctx, gib(d.vram()), gib(d.ram()), d.step_bytes / 1e6, d.step_us, d.tokens_per_s());
                 for p in Preset::ALL {
-                    let c = EngineConfig::preset(p, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                    let mut c = EngineConfig::preset(p, m.num_hidden_layers, &mem_layers);
+                    c.index_dim = idx_dim;
+                    if let Some(h) = hot_opt { c.hot_tokens = h; }
+                    if let Some(k) = arg(&args, "keep") { c.keep = k.parse()?; }
+                    apply_budget(&args, &mut c);
                     let r = plan::plan(&m, &c, wbytes, ctx, flows);
                     println!("{:<15} {:>8} {:>10.2} {:>10.2} {:>10.0}MB {:>10.0} {:>9.0}", p.name(), ctx, gib(r.vram()), gib(r.ram()), r.step_bytes / 1e6, r.step_us, r.tokens_per_s());
                 }
             }
-            println!("\nValidación de presets (índices entrenados hoy: capas {QWEN05_MEMORY_LAYERS:?}):");
+            println!("\nValidación de presets (capas de memoria por defecto: {mem_layers:?}):");
             for p in Preset::ALL {
-                let c = EngineConfig::preset(p, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
-                let (err, warn) = c.validate(&m, false, &QWEN05_MEMORY_LAYERS);
+                let c = EngineConfig::preset(p, m.num_hidden_layers, &mem_layers);
+                let (err, warn) = c.validate(&m, false, &mem_layers);
                 let estado = if !err.is_empty() { format!("BLOQUEADO: {}", err.join("; ")) } else if !warn.is_empty() { format!("{} avisos (p.ej. {})", warn.len(), warn[0]) } else { "listo".into() };
                 println!("  {:<15} {estado}", p.name());
             }
@@ -172,7 +244,7 @@ fn real_main() -> Result<()> {
             let ids: Vec<u32> = r["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
             let want: Vec<u32> = r["gen"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
             let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::RetrofitMem3);
-            let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &mem_layers);
             if arg(&args, "dense").is_some() {
                 ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
             }
@@ -186,12 +258,14 @@ fn real_main() -> Result<()> {
             let mode = arg(&args, "mode").unwrap_or_else(|| "graph".into());
             let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Dense);
             let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
-            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args))?;
+            let use_ix = arg(&args, "dense").is_none();
+            let cmax = cmax_arg(&args, use_ix);
+            let mut q = Qwen2::load(&gpu, &model_dir, ecfg, nmax, cmax)?;
             q.use_graph = mode == "graph";
-            if arg(&args, "dense").is_none() {
-                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
+            if use_ix {
+                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
             }
-            apply_dca(&args, &mut q, nmax)?;
+            apply_dca(&args, &mut q, ids.len())?;
             let (free1, _) = gpu.mem_info()?;
             let t0 = std::time::Instant::now();
             let (mut next, _) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
@@ -246,7 +320,7 @@ fn real_main() -> Result<()> {
                 let tiered = kv == "tier";
                 let pmode = PrefillMode::parse(pm).ok_or("prefill: fp32|dense|sparse")?;
                 let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::SparseAll);
-                let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &mem_layers);
                 if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
                 apply_budget(&args, &mut ecfg);
                 if full {
@@ -257,9 +331,10 @@ fn real_main() -> Result<()> {
                 let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(keep);
                 // con dos niveles y prefill de tensor cores el KV va directo al anillo + arena (sin caché completa)
                 let native = tiered && pmode != PrefillMode::Fp32;
-                let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !native)?;
-                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
-                apply_dca(&args, &mut q, nmax)?;
+                let cmax = cmax_arg(&args, true);
+                let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax, !native)?;
+                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+                apply_dca(&args, &mut q, ids.len())?;
                 if native {
                     q.enable_tier(&gpu, tier_cfg(&args), None)?;
                 }
@@ -319,7 +394,7 @@ fn real_main() -> Result<()> {
             let dense = arg(&args, "dense").is_some();
             let tiered = arg(&args, "vram").is_none() && !dense;
             let preset = arg(&args, "preset").and_then(|p| Preset::parse(&p)).unwrap_or(Preset::SparseAll);
-            let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            let mut ecfg = EngineConfig::preset(preset, m.num_hidden_layers, &mem_layers);
             if dense {
                 ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
             }
@@ -332,9 +407,12 @@ fn real_main() -> Result<()> {
             let nmax = arg(&args, "nmax").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).max((ids.len() + ngen + 64).div_ceil(64) * 64);
             let kmax_ix = ecfg.kmax_for(nmax);
             let (free0, _) = gpu.mem_info()?;
-            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), !tiered)?;
-            q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
-            let dca_on = apply_dca(&args, &mut q, nmax)?;
+            let cmax = cmax_arg(&args, !dense);
+            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax, !tiered)?;
+            if !dense {
+                q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+            }
+            let dca_on = apply_dca(&args, &mut q, ids.len())?;
             // con Dual Chunk Attention las posiciones de RoPE no pasan de chunk_size: sin YaRN (como vLLM)
             let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
@@ -345,10 +423,11 @@ fn real_main() -> Result<()> {
             let (free1, _) = gpu.mem_info()?;
             let (mut next, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
             let (free2, _) = gpu.mem_info()?;
-            println!("{} tokens (aguja en {:.0} %) · YaRN ×{} · DCA {} · prefill {:?} {:.1} s ({:.0} tok/s, lejano atendido {:.1} %) · VRAM {:.2} GiB (máx. en ingesta {:.2}) · RAM {:.2} GiB",
+            let vram_dec = free0.saturating_sub(free2);
+            let vram_peak = free0.saturating_sub(free1) + ps.buf_bytes;
+            println!("{} tokens (aguja en {:.0} %) · YaRN ×{} · DCA {} · prefill {:?} {:.1} s ({:.0} tok/s, lejano atendido {:.1} %) · VRAM decode {:.2} GiB (pico ingesta {:.2}) · RAM {}",
                 ids.len(), 100.0 * r["depth"].as_f64().unwrap_or(0.0), yarn, if dca_on { "sí" } else { "no" }, pmode, ps.seconds,
-                ps.tokens as f64 / ps.seconds, 100.0 * ps.far_kept, gib((free0 - free1) as f64), gib((free0 - free2) as f64),
-                gib(q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0)));
+                ps.tokens as f64 / ps.seconds, 100.0 * ps.far_kept, gib(vram_dec as f64), gib(vram_peak as f64), ram_report(&q));
             let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
             let mut got = vec![next];
             let t1 = std::time::Instant::now();
@@ -372,25 +451,31 @@ fn real_main() -> Result<()> {
             let questions: Vec<Vec<u32>> = r["questions"].as_array().ok_or("sin 'questions'")?.iter().map(read_ids).collect();
             let ngen: usize = arg(&args, "gen").and_then(|v| v.parse().ok()).unwrap_or(12);
             let pmode = arg(&args, "prefill").and_then(|p| PrefillMode::parse(&p)).unwrap_or(PrefillMode::Sparse);
-            let mut ecfg = EngineConfig::preset(Preset::SparseAll, m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+            let mut ecfg = EngineConfig::preset(Preset::SparseAll, m.num_hidden_layers, &mem_layers);
             if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
             apply_budget(&args, &mut ecfg);
             let pkeep: f64 = arg(&args, "pkeep").and_then(|v| v.parse().ok()).unwrap_or(ecfg.keep);
             let gpu = Gpu::new(0)?;
+            let (free0, total_vram) = gpu.mem_info()?;
             let qmax = questions.iter().map(|q| q.len()).max().unwrap_or(0);
             let nmax = (ids.len() + qmax + ngen + 64).div_ceil(64) * 64;
             let kmax_ix = ecfg.kmax_for(nmax);
-            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax_arg(&args), false)?;
-            q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax_arg(&args), kmax_ix)?);
-            let dca_on = apply_dca(&args, &mut q, nmax)?;
+            let cmax = cmax_arg(&args, true);
+            let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax, false)?;
+            q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+            let dca_on = apply_dca(&args, &mut q, ids.len())?;
             let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
             q.set_yarn(yarn)?;
             q.enable_tier(&gpu, tier_cfg(&args), None)?;
+            let (free1, _) = gpu.mem_info()?;
             let (_, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;
-            println!("{} tokens · {} agujas · DCA {} · YaRN ×{yarn} · ingesta {:.1} s ({:.0} tok/s) · RAM {:.2} GiB",
+            let (free2, _) = gpu.mem_info()?;
+            let vram_dec = free0.saturating_sub(free2);
+            let vram_peak = free0.saturating_sub(free1) + ps.buf_bytes;
+            println!("{} tokens · {} agujas · DCA {} · YaRN ×{yarn} · ingesta {:.1} s ({:.0} tok/s) · VRAM decode {:.2} GiB (pico ingesta {:.2}, libre {:.2}/{:.2}) · RAM {}",
                 ids.len(), needles.len(), if dca_on { "sí" } else { "no" }, ps.seconds, ps.tokens as f64 / ps.seconds,
-                gib(q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0)));
+                gib(vram_dec as f64), gib(vram_peak as f64), gib(free2 as f64), gib(total_vram as f64), ram_report(&q));
             let carry = q.index_carry_save()?;
             let n = ids.len();
             let (mut ok, mut steps, mut tsteps) = (0usize, 0usize, 0f64);
@@ -444,15 +529,15 @@ fn real_main() -> Result<()> {
                             continue;
                         }
                         let pname = if tiered { "sparse-all" } else { name.as_str() };
-                        let mut ecfg = EngineConfig::preset(Preset::parse(pname).unwrap_or(Preset::RetrofitMem3), m.num_hidden_layers, &QWEN05_MEMORY_LAYERS);
+                        let mut ecfg = EngineConfig::preset(Preset::parse(pname).unwrap_or(Preset::RetrofitMem3), m.num_hidden_layers, &mem_layers);
                         if name == "densa" {
                             ecfg.layers = vec![raycull_engine::LayerPolicy::Dense; m.num_hidden_layers];
                         }
+                        if let Some(k) = arg(&args, "keep") { ecfg.keep = k.parse()?; }
                         let nmax = (ctx + warm + steps + 64).div_ceil(64) * 64;
                         let (free0, _) = gpu.mem_info()?;
                         apply_budget(&args, &mut ecfg);
-            let _keep = ecfg.keep;
-            let kmax_ix = ecfg.kmax_for(nmax);
+                        let kmax_ix = ecfg.kmax_for(nmax);
                         let mut q = match Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, 64, !tiered) {
                             Ok(q) => q,
                             Err(e) => {
@@ -464,6 +549,9 @@ fn real_main() -> Result<()> {
                         if name != "densa" {
                             q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, 64, kmax_ix)?);
                         }
+                        if mode != "legacy" {
+                            apply_dca(&args, &mut q, ctx)?;
+                        }
                         if tiered {
                             if let Err(e) = q.enable_tier(&gpu, tier_cfg(&args), None) {
                                 println!("{name:<15} {mode:<7} {ctx:>8}  no cabe: {e}");
@@ -472,7 +560,8 @@ fn real_main() -> Result<()> {
                         }
                         q.fill_synthetic(&gpu)?;
                         let (free1, _) = gpu.mem_info()?;
-                        let ram = q.tier.as_ref().map(|t| t.arena.bytes as f64).unwrap_or(0.0);
+                        let ram = q.tier.as_ref().map(|t| t.pinned_bytes() as f64).unwrap_or(0.0);
+                        let emb_note = if q.embed_ram_bytes() > 0 { format!(" (+emb {:.2})", gib(q.embed_ram_bytes() as f64)) } else { String::new() };
                         let mut t = 1234u32;
                         let run = |q: &mut Qwen2, pos: usize, t: u32| -> raycull_cuda::Result<u32> {
                             if mode == "legacy" { q.forward(&[t % 50000 + 100], pos) } else { q.step(t % 50000 + 100, pos) }
@@ -486,8 +575,8 @@ fn real_main() -> Result<()> {
                             t = run(&mut q, ctx + warm + i, t)?;
                         }
                         let dt = t0.elapsed().as_secs_f64() / steps as f64;
-                        println!("{name:<15} {mode:<7} {ctx:>8} {:>9.1} {:>9.2} {:>9.2} {:>8.2}  {}", 1.0 / dt, dt * 1e3,
-                            gib((free0 - free1) as f64), gib(ram), tier_report(&q, st0));
+                        println!("{name:<15} {mode:<7} {ctx:>8} {:>9.1} {:>9.2} {:>9.2} {:>8.2}{}  {}", 1.0 / dt, dt * 1e3,
+                            gib(free0.saturating_sub(free1) as f64), gib(ram), emb_note, tier_report(&q, st0));
                     }
                 }
             }

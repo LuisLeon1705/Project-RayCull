@@ -54,7 +54,7 @@ impl Qwen2 {
             let li = self.index.as_ref().and_then(|ix| ix.layers.iter().position(|&x| x == l));
             let ti = self.tier_layer[l];
             // presupuesto propio de la capa (0 = el global de step_setup)
-            let kl_i = if e.top_blocks > 0 && !e.layer_top_blocks.is_empty() { e.k_layer(l) as i32 } else { 0i32 };
+            let kl_i = e.layer_top_blocks.get(l).copied().unwrap_or(0) as i32;
             // caché de la capa: completa [NKV][nmax] o dos niveles (anillo + caliente) [NKV][ld]
             let (ck, cv, ld, ring, arena, nu, u0) = match (ti, &self.tier) {
                 (Some(ti), Some(t)) => {
@@ -190,11 +190,13 @@ impl Qwen2 {
         self.lm_head()?;
         unsafe {
             launch(&self.k.argmax, (1, 1, 1), (1024, 1, 1), 0, s, kargs![self.logits.ptr, v_i, self.amax.ptr])?;
-            launch(&self.k.finish, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.amax.ptr, dynp, self.io_out.dptr])?;
         }
         if self.tier.is_some() {
             self.ev_join.record(&self.side)?;
             s.wait(&self.ev_join)?;
+        }
+        unsafe {
+            launch(&self.k.finish, (1, 1, 1), (32, 1, 1), 0, s, kargs![self.amax.ptr, dynp, self.io_out.dptr])?;
         }
         Ok(())
     }
@@ -212,7 +214,9 @@ impl Qwen2 {
         self.seq = self.seq.wrapping_add(1).max(1);
         let seq = self.seq as i32;
         let p = self.io_in.ptr as *mut i32;
+        let o_mut = self.io_out.ptr as *mut i32;
         unsafe {
+            write_volatile(o_mut.add(2), 0); // limpia la bandera de error del buzón antes de cada paso
             write_volatile(p, token as i32);
             write_volatile(p.add(1), pos as i32);
             write_volatile(p.add(2), seq);
@@ -251,13 +255,24 @@ impl Qwen2 {
         if unsafe { read_volatile(o.add(2)) } != 0 {
             return Err("buzón: la CPU no respondió a tiempo (nivel en RAM)".into());
         }
-        // fracción atendida por las capas Memory (analítica, igual que en `forward`)
+        // fracción media atendida por las capas Memory (analítica, teniendo en cuenta presupuestos por capa)
         let e = &self.ecfg;
         let local0 = ((pos + 1).saturating_sub(e.window) / e.block) * e.block;
-        if local0 > e.sink && self.index.is_some() {
-            let nb = (local0 - e.sink) / e.block;
-            let k = e.k_for(nb).min(self.index.as_ref().unwrap().kmax);
-            self.last_attended = (e.sink + k * e.block + pos + 1 - local0) as f64 / (pos + 1) as f64;
+        if local0 > e.sink {
+            if let Some(ix) = &self.index {
+                let nb = (local0 - e.sink) / e.block;
+                let (mut sum, mut cnt) = (0f64, 0usize);
+                for (l, &pol) in e.layers.iter().enumerate() {
+                    if pol == LayerPolicy::Memory && ix.layers.contains(&l) {
+                        let k = e.k_for_layer(l, nb).min(ix.kmax);
+                        sum += (e.sink + k * e.block + pos + 1 - local0) as f64 / (pos + 1) as f64;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    self.last_attended = sum / cnt as f64;
+                }
+            }
         }
         Ok(unsafe { read_volatile(o) } as u32)
     }
