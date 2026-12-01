@@ -8,7 +8,7 @@
 //!   raycull multineedle --file=py/data/long/multi_N_K_S.json [...]   una ingesta y una pregunta por aguja (rebobinando)
 //!   raycull bench [--ctx=a,b] [--configs=densa,sparse-all,tier] [--modes=legacy,graph] [--hot=32768]
 use raycull_cuda::{Gpu, Result};
-use raycull_engine::model::{PrefillMode, Qwen2, TokIndexGpu, Q4_FILE};
+use raycull_engine::model::{PrefillMode, ProbeTarget, Qwen2, StepProbe, TokIndexGpu, Q4_FILE};
 use raycull_engine::tier::TierCfg;
 use raycull_engine::{config::ModelConfig, plan, weights, EngineConfig, Preset, QWEN05_MEMORY_LAYERS};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,128 @@ fn digits(toks: &[u32]) -> String {
 
 fn read_ids(v: &serde_json::Value) -> Vec<u32> {
     v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
+}
+
+/// Imprime el diagnóstico por capa/cabeza de un paso inspeccionado (`--probe=...` en `multineedle`).
+fn print_needle_probe(
+    ni: usize,
+    needles: &[serde_json::Value],
+    targets: &[ProbeTarget],
+    got_digits: &str,
+    hit: bool,
+    sp: &StepProbe,
+    g: usize,
+) {
+    let nd = &needles[ni];
+    let want = nd["value"].as_str().unwrap_or("");
+    let key = nd["key"].as_str().unwrap_or("?");
+    let depth = 100.0 * nd["depth"].as_f64().unwrap_or(0.0);
+    // Identifica qué otra aguja coincide con las cifras generadas (si falló); si acertó, usa el distractor
+    // con mayor puntuación `q·k` medio en capas 12..=24.
+    let dist_idx = needles.iter().enumerate()
+        .find(|&(j, x)| j != ni && got_digits.starts_with(x["value"].as_str().unwrap_or("___")))
+        .map(|(j, _)| j)
+        .unwrap_or_else(|| {
+            let mut best_j = (ni + 1) % needles.len();
+            let mut best_s = f32::NEG_INFINITY;
+            for j in 0..needles.len() {
+                if j == ni { continue; }
+                let mut sum = 0f32;
+                for lp in &sp.layers {
+                    if (12..=24).contains(&lp.layer) {
+                        for hp in &lp.heads {
+                            sum += hp.targets[j].qk_max;
+                        }
+                    }
+                }
+                if sum > best_s {
+                    best_s = sum;
+                    best_j = j;
+                }
+            }
+            best_j
+        });
+    let dnd = &needles[dist_idx];
+    let dkey = dnd["key"].as_str().unwrap_or("?");
+    let dval = dnd["value"].as_str().unwrap_or("?");
+    let ddepth = 100.0 * dnd["depth"].as_f64().unwrap_or(0.0);
+    println!("  [PROBE aguja #{ni} '{key}' {depth:.1}% esperado={want} generado={got_digits} ({}) | blks={}..={}]",
+        if hit { "OK" } else { "FALLO" }, targets[ni].b0, targets[ni].b1);
+    println!("  [vs distractor #{dist_idx} '{dkey}' {ddepth:.1}% val={dval} | blks={}..={} | nb_far={}]",
+        targets[dist_idx].b0, targets[dist_idx].b1, sp.nb);
+
+    let mut total_h = 0usize;
+    let mut tgt_in = 0usize;
+    let mut dst_in = 0usize;
+    let mut mid_h = 0usize;
+    let mut mid_tgt_in = 0usize;
+    let mut mid_dst_in = 0usize;
+    let mut tgt_ranks = Vec::new();
+    let mut dst_ranks = Vec::new();
+    let mut mid_tgt_ranks = Vec::new();
+    let mut mid_dst_ranks = Vec::new();
+    // Contadores sobre cabezas activas sobre aguja/distractor (max(tgt_qk, dst_qk) >= topk_max - 2.0 en la misma q_head)
+    let (mut c_miss_win, mut c_miss_low, mut c_in_loss, mut c_in_win) = (0usize, 0usize, 0usize, 0usize);
+
+    println!("    L  hv   K | objetivo (tokidx + q·k)                      | distractor (tokidx + q·k)              | topK_max | veredicto");
+    for lp in &sp.layers {
+        let mid = (12..=24).contains(&lp.layer);
+        for hp in &lp.heads {
+            let te = &hp.targets[ni];
+            let de = &hp.targets[dist_idx];
+            total_h += 1;
+            if te.in_topk { tgt_in += 1; }
+            if de.in_topk { dst_in += 1; }
+            tgt_ranks.push(te.rank);
+            dst_ranks.push(de.rank);
+            if mid {
+                mid_h += 1;
+                if te.in_topk { mid_tgt_in += 1; }
+                if de.in_topk { mid_dst_in += 1; }
+                mid_tgt_ranks.push(te.rank);
+                mid_dst_ranks.push(de.rank);
+            }
+            // Cabeza Q local `best_j` con mayor ventaja de aguja o distractor respecto al fondo topK_max_by_q[j]
+            let mut best_j = 0usize;
+            let mut best_rel = f32::NEG_INFINITY;
+            for j in 0..g {
+                let rel = te.qk_by_q[j].max(de.qk_by_q[j]) - hp.topk_max_by_q[j];
+                if rel > best_rel {
+                    best_rel = rel;
+                    best_j = j;
+                }
+            }
+            let t_qk = te.qk_by_q[best_j];
+            let d_qk = de.qk_by_q[best_j];
+            let m_qk = hp.topk_max_by_q[best_j];
+            let active = best_rel >= -2.0;
+            let verdict = match (te.in_topk, t_qk >= d_qk) {
+                (false, true) => { if active { c_miss_win += 1; } "INDEX_MISS_WOULD_WIN" }
+                (false, false) => { if active { c_miss_low += 1; } "INDEX_MISS_LOWER_QK" }
+                (true, false) => { if active { c_in_loss += 1; } "IN_TOPK_ATTN_LOSS" }
+                (true, true) => { if active { c_in_win += 1; } "IN_TOPK_TARGET_WIN" }
+            };
+            if active || (12..=20).contains(&lp.layer) {
+                println!(
+                    "    L{:02} h{} {:>3} | {:>3} rk={:>5} idx={:+6.2}({:+6.2}) qk={:+6.2}(q{}) | {:>3} rk={:>5} qk={:+6.2}(mx {:+6.2}) | {:+7.2} | {}{}",
+                    lp.layer, hp.kv_head, hp.k,
+                    if te.in_topk { "IN" } else { "OUT" }, te.rank, te.idx_score, hp.thr_score, t_qk, best_j,
+                    if de.in_topk { "IN" } else { "OUT" }, de.rank, d_qk, de.qk_max,
+                    m_qk, verdict, if active { " *" } else { "" },
+                );
+            }
+        }
+    }
+    tgt_ranks.sort_unstable();
+    dst_ranks.sort_unstable();
+    mid_tgt_ranks.sort_unstable();
+    mid_dst_ranks.sort_unstable();
+    let med = |v: &[usize]| if v.is_empty() { 0 } else { v[v.len() / 2] };
+    println!("  [RESUMEN #{ni}] global: tgt IN {tgt_in}/{total_h} (rk med={}, mín={}), dst IN {dst_in}/{total_h} (rk med={}, mín={})",
+        med(&tgt_ranks), tgt_ranks.first().copied().unwrap_or(0), med(&dst_ranks), dst_ranks.first().copied().unwrap_or(0));
+    println!("  [RESUMEN #{ni}] capas 12–24: tgt IN {mid_tgt_in}/{mid_h} (rk med={}, mín={}), dst IN {mid_dst_in}/{mid_h} (rk med={}, mín={})",
+        med(&mid_tgt_ranks), mid_tgt_ranks.first().copied().unwrap_or(0), med(&mid_dst_ranks), mid_dst_ranks.first().copied().unwrap_or(0));
+    println!("  [RESUMEN #{ni}] cabezas activas (*, ΔtopK ≥ -2): INDEX_MISS_WOULD_WIN={c_miss_win} · INDEX_MISS_LOWER_QK={c_miss_low} · IN_TOPK_ATTN_LOSS={c_in_loss} · IN_TOPK_TARGET_WIN={c_in_win}");
 }
 
 /// Capas de memoria por defecto para RetrofitMem3/VariantB: las sondadas en Qwen2.5-0.5B o 3 capas centrales.
@@ -478,9 +600,51 @@ fn real_main() -> Result<()> {
                 gib(vram_dec as f64), gib(vram_peak as f64), gib(free2 as f64), gib(total_vram as f64), ram_report(&q));
             let carry = q.index_carry_save()?;
             let n = ids.len();
-            let (mut ok, mut steps, mut tsteps) = (0usize, 0usize, 0f64);
+            let sink = q.ecfg.sink;
+            let block = q.ecfg.block;
+            let probe_spec = arg(&args, "probe");
+            let (only_probed, probe_all, probe_fail, probe_idxs): (bool, bool, bool, Vec<usize>) = match &probe_spec {
+                None => (false, false, false, Vec::new()),
+                Some(s) => {
+                    let (only, rest) = match s.strip_prefix("only:") {
+                        Some(r) => (true, r),
+                        None => (false, s.as_str()),
+                    };
+                    let mut all = false;
+                    let mut fail = false;
+                    let mut idxs = Vec::new();
+                    for tok in rest.split(',').filter(|x| !x.is_empty()) {
+                        match tok {
+                            "all" => all = true,
+                            "fail" => fail = true,
+                            _ => idxs.push(tok.parse::<usize>()?),
+                        }
+                    }
+                    (only, all, fail, idxs)
+                }
+            };
+            let targets: Vec<ProbeTarget> = if probe_spec.is_some() {
+                needles.iter().enumerate().map(|(ni, nd)| {
+                    let p = nd["pos"].as_u64().unwrap_or(0) as usize;
+                    let b0 = p.saturating_sub(5).saturating_sub(sink) / block;
+                    let b1 = (p + 7).saturating_sub(sink) / block;
+                    ProbeTarget {
+                        name: format!("#{ni} {}", nd["key"].as_str().unwrap_or("?")),
+                        b0,
+                        b1,
+                    }
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            let (mut ok, mut run_cnt, mut steps, mut tsteps) = (0usize, 0usize, 0usize, 0f64);
             let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
-            for (nd, qs) in needles.iter().zip(&questions) {
+            for (ni, (nd, qs)) in needles.iter().zip(&questions).enumerate() {
+                let explicit_probe = probe_all || probe_idxs.contains(&ni);
+                if only_probed && !explicit_probe {
+                    continue;
+                }
+                run_cnt += 1;
                 q.index_carry_restore(&carry)?;
                 let t0 = std::time::Instant::now();
                 let mut pos = n;
@@ -489,9 +653,17 @@ fn real_main() -> Result<()> {
                     next = q.step(t, pos)?;
                     pos += 1;
                 }
+                let first_out = next;
                 let mut got = vec![next];
-                for _ in 0..ngen - 1 {
-                    next = q.step(next, pos)?;
+                let mut sp = None;
+                for gi in 0..ngen - 1 {
+                    if gi == 0 && explicit_probe {
+                        let (tok, rep) = q.step_probe(next, pos, &targets)?;
+                        next = tok;
+                        sp = Some(rep);
+                    } else {
+                        next = q.step(next, pos)?;
+                    }
                     pos += 1;
                     got.push(next);
                 }
@@ -504,8 +676,21 @@ fn real_main() -> Result<()> {
                 ok += hit as usize;
                 println!("  profundidad {:>5.1} % · esperado {want} · cifras {d:<12} · {}", 100.0 * nd["depth"].as_f64().unwrap_or(0.0),
                     if hit { "RECUPERADA" } else { "fallo" });
+                if probe_fail && !hit && sp.is_none() {
+                    q.index_carry_restore(&carry)?;
+                    let mut p2 = n;
+                    for &t in qs {
+                        q.step(t, p2)?;
+                        p2 += 1;
+                    }
+                    let (_, rep) = q.step_probe(first_out, p2, &targets)?;
+                    sp = Some(rep);
+                }
+                if let Some(rep) = &sp {
+                    print_needle_probe(ni, &needles, &targets, &d, hit, rep, q.dims.g);
+                }
             }
-            println!("aciertos {ok}/{} · {:.1} tok/s en preguntas y respuestas · {}", needles.len(), steps as f64 / tsteps, tier_report(&q, st0));
+            println!("aciertos {ok}/{run_cnt} · {:.1} tok/s en preguntas y respuestas · {}", steps as f64 / tsteps, tier_report(&q, st0));
         }
         "bench" => {
             // Velocidad de decode a contexto largo con KV sintético (sin prefill).

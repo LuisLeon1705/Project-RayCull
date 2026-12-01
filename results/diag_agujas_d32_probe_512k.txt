@@ -1,0 +1,383 @@
+﻿== probe 512K · d=32 · DCA auto · K=128, 12-20:256 · agujas 4(control),5,8,14 · 2026-12-01T14:39:44
+  prefill 65536/524288 tokens · 38 s · 1736 tok/s
+  prefill 131072/524288 tokens · 77 s · 1693 tok/s
+  prefill 196608/524288 tokens · 118 s · 1664 tok/s
+  prefill 262144/524288 tokens · 160 s · 1639 tok/s
+  prefill 327680/524288 tokens · 204 s · 1608 tok/s
+  prefill 393216/524288 tokens · 248 s · 1583 tok/s
+  prefill 458752/524288 tokens · 294 s · 1560 tok/s
+  prefill 524288/524288 tokens · 342 s · 1533 tok/s
+524288 tokens · 16 agujas · DCA sí · YaRN ×1 · ingesta 342.0 s (1533 tok/s) · VRAM decode 6.01 GiB (pico ingesta 6.34, libre 0.94/8.00) · RAM 6.68 GiB pinned (arena 6.24 + kst 0.44) + embed 1.02 GiB
+  profundidad  29.0 % · esperado 9795465 · cifras 9795465      · RECUPERADA
+  [PROBE aguja #4 'icy-tunnel' 29.0% esperado=9795465 generado=9795465 (OK) | blks=9498..=9499]
+  [vs distractor #14 'keen-beacon' 89.0% val=5098169 | blks=29159..=29160 | nb_far=32701]
+    L  hv   K | objetivo (tokidx + q·k)                      | distractor (tokidx + q·k)              | topK_max | veredicto
+    L00 h0 128 | OUT rk=14271 idx= +3.44( +3.71) qk=-97.70(q0) | OUT rk=26038 qk=-93.13(mx +269.60) |  -91.46 | INDEX_MISS_LOWER_QK *
+    L00 h2 128 | OUT rk= 1742 idx= +2.29( +2.67) qk=+338.72(q4) | OUT rk=17996 qk=+332.75(mx +3057.37) | +339.30 | INDEX_MISS_WOULD_WIN *
+    L01 h1 128 | OUT rk=18063 idx= +2.56( +3.54) qk= +6.02(q0) | OUT rk=17385 qk= +8.60(mx  +8.60) |  +10.56 | INDEX_MISS_LOWER_QK *
+    L02 h0 128 | OUT rk=  161 idx= +4.31( +4.33) qk= -0.89(q1) | OUT rk=  595 qk= +1.65(mx  +5.89) |   +3.47 | INDEX_MISS_LOWER_QK *
+    L02 h2 128 | OUT rk= 2359 idx= +3.38( +4.10) qk= +3.05(q0) | OUT rk= 2819 qk= +5.68(mx  +6.68) |   +7.57 | INDEX_MISS_LOWER_QK *
+    L02 h3 128 |  IN rk=    2 idx= +5.38( +3.46) qk= +6.05(q5) |  IN rk=   15 qk=+10.25(mx +10.25) |  +11.32 | IN_TOPK_ATTN_LOSS *
+    L03 h0 128 | OUT rk=  936 idx= +2.52( +2.86) qk= +5.52(q0) | OUT rk= 5062 qk= +9.65(mx +12.08) |  +10.42 | INDEX_MISS_LOWER_QK *
+    L03 h2 128 | OUT rk= 1039 idx= +2.45( +2.88) qk= -1.24(q4) | OUT rk= 6415 qk= +0.66(mx  +3.05) |   +2.54 | INDEX_MISS_LOWER_QK *
+    L04 h0 128 | OUT rk= 1006 idx= +4.35( +5.10) qk=-13.12(q2) | OUT rk= 1046 qk= -5.74(mx  -5.74) |   -6.39 | INDEX_MISS_LOWER_QK *
+    L04 h1 128 |  IN rk=    5 idx= +9.03( +4.33) qk= +0.81(q6) |  IN rk=   14 qk= -1.35(mx  -0.44) |   +0.81 | IN_TOPK_TARGET_WIN *
+    L04 h3 128 |  IN rk=    3 idx= +2.17( +1.71) qk=-13.37(q3) |  IN rk=   57 qk= -8.68(mx  -7.31) |   -7.29 | IN_TOPK_ATTN_LOSS *
+    L05 h0 128 |  IN rk=   13 idx= +4.56( +3.62) qk=-15.98(q1) |  IN rk=   19 qk= -7.98(mx  -4.25) |   -6.60 | IN_TOPK_ATTN_LOSS *
+    L05 h1 128 |  IN rk=    7 idx= +4.44( +3.81) qk= -8.63(q3) |  IN rk=   23 qk= -5.98(mx  -4.64) |   -5.82 | IN_TOPK_ATTN_LOSS *
+    L05 h2 128 |  IN rk=   23 idx= +5.10( +4.03) qk= -1.45(q6) |  IN rk=   14 qk= -5.27(mx  -0.32) |   -1.28 | IN_TOPK_TARGET_WIN *
+    L05 h3 128 |  IN rk=   19 idx= +5.46( +4.23) qk= -8.96(q3) |  IN rk=   15 qk= -6.46(mx  -4.23) |   -6.15 | IN_TOPK_ATTN_LOSS *
+    L06 h1 128 | OUT rk= 1857 idx= +3.77( +4.69) qk=-10.11(q3) | OUT rk=  653 qk= -7.99(mx  -2.67) |   -7.58 | INDEX_MISS_LOWER_QK *
+    L06 h2 128 |  IN rk=   81 idx= +2.13( +2.07) qk= +3.37(q5) | OUT rk=  627 qk=+10.81(mx +13.17) |  +12.77 | IN_TOPK_ATTN_LOSS *
+    L07 h0 128 |  IN rk=    1 idx= +5.41( +3.55) qk= -2.10(q6) |  IN rk=   12 qk= -2.98(mx  -2.98) |   -1.11 | IN_TOPK_TARGET_WIN *
+    L07 h1 128 |  IN rk=   69 idx= +3.19( +3.10) qk= -5.28(q3) |  IN rk=  124 qk= -3.32(mx  -3.32) |   -1.93 | IN_TOPK_ATTN_LOSS *
+    L07 h2 128 |  IN rk=    1 idx= +4.30( +3.37) qk= -5.16(q1) |  IN rk=   13 qk= -5.81(mx  -3.49) |   -4.83 | IN_TOPK_TARGET_WIN *
+    L07 h3 128 | OUT rk=  375 idx= +3.29( +3.54) qk= -0.00(q3) | OUT rk=  564 qk= +7.12(mx  +7.12) |   +6.68 | INDEX_MISS_LOWER_QK *
+    L08 h1 128 |  IN rk=    7 idx= +5.34( +4.43) qk= -9.53(q0) |  IN rk=   13 qk= -5.49(mx  -4.00) |   -4.11 | IN_TOPK_ATTN_LOSS *
+    L08 h2 128 | OUT rk= 4547 idx= +1.37( +2.36) qk=-13.74(q5) | OUT rk=14260 qk=-10.53(mx  -9.23) |   -9.15 | INDEX_MISS_LOWER_QK *
+    L08 h3 128 |  IN rk=    3 idx= +9.01( +5.17) qk= -0.48(q1) |  IN rk=   14 qk= -0.71(mx  -0.41) |   +0.64 | IN_TOPK_TARGET_WIN *
+    L09 h0 128 |  IN rk=   21 idx= +5.97( +4.48) qk= -6.30(q0) |  IN rk=    7 qk= -0.29(mx  -0.07) |   -0.29 | IN_TOPK_ATTN_LOSS *
+    L09 h1 128 |  IN rk=    1 idx= +7.38( +3.81) qk= +7.67(q1) |  IN rk=   16 qk= +6.90(mx  +6.90) |   +7.77 | IN_TOPK_TARGET_WIN *
+    L09 h2 128 |  IN rk=    1 idx= +5.35( +4.25) qk= -4.22(q5) |  IN rk=   10 qk= -1.40(mx  -0.44) |   +0.59 | IN_TOPK_ATTN_LOSS *
+    L10 h1 128 | OUT rk=  348 idx= +3.12( +3.39) qk=-17.28(q6) | OUT rk=  977 qk= -5.30(mx  -4.42) |   -6.81 | INDEX_MISS_LOWER_QK *
+    L11 h2 128 | OUT rk=  359 idx= +2.91( +3.21) qk=-14.33(q2) | OUT rk= 1382 qk= -8.41(mx  -8.41) |   -6.46 | INDEX_MISS_LOWER_QK *
+    L11 h3 128 |  IN rk=    4 idx= +8.52( +4.91) qk= +5.44(q3) |  IN rk=    3 qk= +2.17(mx  +2.17) |   +5.96 | IN_TOPK_TARGET_WIN *
+    L12 h0 256 | OUT rk= 2308 idx= +3.53( +4.51) qk= +2.14(q3) | OUT rk= 2038 qk=+14.85(mx +21.21) |  +14.15 | INDEX_MISS_LOWER_QK *
+    L12 h1 256 |  IN rk=  137 idx= +6.62( +5.07) qk= +3.85(q0) |  IN rk=  129 qk= +6.13(mx  +6.13) |   +9.01 | IN_TOPK_ATTN_LOSS
+    L12 h2 256 |  IN rk=  113 idx= +7.71( +5.22) qk= +7.28(q6) |  IN rk=   77 qk= +9.20(mx  +9.20) |   +9.73 | IN_TOPK_ATTN_LOSS *
+    L12 h3 256 |  IN rk=   20 idx= +7.53( +4.49) qk= +6.91(q3) |  IN rk=   17 qk= +4.34(mx  +4.34) |   +7.83 | IN_TOPK_TARGET_WIN *
+    L13 h0 256 |  IN rk=  125 idx= +7.57( +6.98) qk= +9.13(q2) |  IN rk=  227 qk=+13.87(mx +21.65) |  +15.85 | IN_TOPK_ATTN_LOSS *
+    L13 h1 256 |  IN rk=  136 idx= +5.29( +3.83) qk= +2.27(q4) |  IN rk=  148 qk= +3.72(mx  +5.60) |   +5.66 | IN_TOPK_ATTN_LOSS *
+    L13 h2 256 |  IN rk=   21 idx= +8.20( +6.89) qk= +9.83(q3) |  IN rk=   70 qk= +9.17(mx +13.18) |  +10.53 | IN_TOPK_TARGET_WIN *
+    L13 h3 256 | OUT rk=  528 idx= +6.25( +6.82) qk= +8.06(q4) | OUT rk=  510 qk= +9.97(mx +11.13) |  +11.98 | INDEX_MISS_LOWER_QK
+    L14 h0 256 |  IN rk=    3 idx=+12.44( +7.45) qk= +6.89(q0) |  IN rk=    4 qk= +3.29(mx  +3.29) |   +6.89 | IN_TOPK_TARGET_WIN *
+    L14 h1 256 |  IN rk=   13 idx= +8.82( +5.74) qk=+33.57(q0) |  IN rk=    3 qk=+31.11(mx +31.80) |  +33.82 | IN_TOPK_TARGET_WIN *
+    L14 h2 256 | OUT rk=  277 idx= +7.64( +7.72) qk= +9.08(q1) |  IN rk=  185 qk=+10.14(mx +10.14) |  +10.51 | INDEX_MISS_LOWER_QK *
+    L14 h3 256 |  IN rk=    6 idx= +8.24( +6.48) qk= +3.78(q2) |  IN rk=    7 qk= +4.10(mx  +5.98) |   +5.45 | IN_TOPK_ATTN_LOSS *
+    L15 h0 256 |  IN rk=  204 idx= +5.52( +5.32) qk= +4.63(q1) |  IN rk=  151 qk= +5.71(mx  +8.13) |   +8.48 | IN_TOPK_ATTN_LOSS
+    L15 h1 256 |  IN rk=  151 idx= +3.72( +3.00) qk=-17.83(q1) |  IN rk=  154 qk= -3.83(mx  -3.83) |   +0.55 | IN_TOPK_ATTN_LOSS
+    L15 h2 256 |  IN rk=   11 idx= +9.87( +6.20) qk= +4.22(q0) |  IN rk=    8 qk= +7.51(mx +10.16) |   +7.51 | IN_TOPK_ATTN_LOSS *
+    L15 h3 256 |  IN rk=  181 idx= +5.21( +4.92) qk= +8.55(q2) |  IN rk=  127 qk=+16.68(mx +34.25) |  +17.43 | IN_TOPK_ATTN_LOSS *
+    L16 h0 256 |  IN rk=   46 idx= +9.75( +7.54) qk=+31.50(q1) |  IN rk=    8 qk=+30.42(mx +41.11) |  +31.50 | IN_TOPK_TARGET_WIN *
+    L16 h1 256 |  IN rk=   11 idx= +9.00( +6.07) qk=+19.35(q0) |  IN rk=    4 qk=+19.17(mx +19.17) |  +19.86 | IN_TOPK_TARGET_WIN *
+    L16 h2 256 |  IN rk=    6 idx=+14.75( +9.12) qk=+27.21(q0) |  IN rk=    7 qk=+24.48(mx +28.20) |  +27.21 | IN_TOPK_TARGET_WIN *
+    L16 h3 256 |  IN rk=  124 idx= +7.40( +5.73) qk=+19.46(q5) |  IN rk=  154 qk=+21.47(mx +21.47) |  +21.48 | IN_TOPK_ATTN_LOSS *
+    L17 h0 256 |  IN rk=  153 idx= +6.62( +5.62) qk=+22.86(q0) |  IN rk=  126 qk=+24.05(mx +24.05) |  +28.28 | IN_TOPK_ATTN_LOSS
+    L17 h1 256 |  IN rk=   12 idx= +9.28( +5.81) qk=+11.98(q3) |  IN rk=    4 qk=+14.78(mx +18.32) |  +14.78 | IN_TOPK_ATTN_LOSS *
+    L17 h2 256 |  IN rk=   38 idx=+11.38( +8.15) qk=+24.24(q4) |  IN rk=   58 qk=+19.73(mx +22.15) |  +24.24 | IN_TOPK_TARGET_WIN *
+    L17 h3 256 |  IN rk=  108 idx= +8.32( +6.95) qk= +2.74(q0) |  IN rk=   29 qk= +8.78(mx +12.18) |   +9.37 | IN_TOPK_ATTN_LOSS *
+    L18 h0 256 | OUT rk= 3208 idx= +4.85( +6.43) qk= +1.97(q0) | OUT rk=  955 qk= +5.00(mx  +5.00) |   +9.08 | INDEX_MISS_LOWER_QK
+    L18 h1 256 |  IN rk=  153 idx= +9.84( +8.98) qk=+13.28(q3) |  IN rk=  141 qk=+13.88(mx +56.73) |  +14.17 | IN_TOPK_ATTN_LOSS *
+    L18 h2 256 |  IN rk=   20 idx=+10.83( +8.61) qk= +9.09(q5) |  IN rk=   60 qk= +9.80(mx +15.97) |  +10.48 | IN_TOPK_ATTN_LOSS *
+    L18 h3 256 |  IN rk=  188 idx= +5.66( +5.39) qk= -1.27(q5) |  IN rk=  140 qk= +1.79(mx  +4.83) |   +2.56 | IN_TOPK_ATTN_LOSS *
+    L19 h0 256 |  IN rk=   73 idx=+12.48(+11.58) qk=+10.71(q6) | OUT rk=  356 qk= +8.19(mx  +8.19) |  +10.91 | IN_TOPK_TARGET_WIN *
+    L19 h1 256 | OUT rk= 3187 idx= +5.39( +6.66) qk= +1.57(q4) |  IN rk=  149 qk= +8.71(mx  +8.71) |   +9.40 | INDEX_MISS_LOWER_QK *
+    L19 h2 256 |  IN rk=    3 idx=+15.58( +9.54) qk=+38.34(q1) |  IN rk=    8 qk=+31.58(mx +31.58) |  +38.34 | IN_TOPK_TARGET_WIN *
+    L19 h3 256 |  IN rk=    2 idx=+14.18(+10.85) qk=+21.45(q0) |  IN rk=    8 qk=+21.61(mx +29.45) |  +21.93 | IN_TOPK_ATTN_LOSS *
+    L20 h0 256 | OUT rk= 3689 idx= +5.01( +7.13) qk= +3.11(q5) | OUT rk= 1658 qk= +8.08(mx  +8.08) |   +9.61 | INDEX_MISS_LOWER_QK *
+    L20 h1 256 |  IN rk=   34 idx= +6.57( +5.36) qk= +2.89(q0) |  IN rk=    1 qk= +8.08(mx +14.93) |   +8.08 | IN_TOPK_ATTN_LOSS *
+    L20 h2 256 |  IN rk=   91 idx=+11.35( +8.52) qk= +8.77(q2) |  IN rk=   92 qk= +6.43(mx +11.75) |   +8.77 | IN_TOPK_TARGET_WIN *
+    L20 h3 256 |  IN rk=    3 idx=+10.35( +6.95) qk=+11.91(q5) |  IN rk=    2 qk=+10.80(mx +10.80) |  +12.06 | IN_TOPK_TARGET_WIN *
+    L21 h0 128 |  IN rk=   18 idx=+11.92( +9.02) qk= +0.08(q2) |  IN rk=   10 qk= -1.26(mx  +2.31) |   +0.88 | IN_TOPK_TARGET_WIN *
+    L21 h1 128 |  IN rk=    5 idx=+10.16( +8.22) qk= +0.76(q0) |  IN rk=   11 qk= -0.77(mx  +2.42) |   +0.76 | IN_TOPK_TARGET_WIN *
+    L21 h2 128 |  IN rk=    3 idx= +8.55( +4.91) qk= +8.61(q0) |  IN rk=   10 qk= +5.93(mx  +5.93) |   +8.61 | IN_TOPK_TARGET_WIN *
+    L21 h3 128 |  IN rk=    7 idx=+16.30(+12.24) qk= -6.60(q0) |  IN rk=   16 qk= -1.85(mx  +5.91) |   -1.85 | IN_TOPK_ATTN_LOSS *
+    L22 h0 128 |  IN rk=    2 idx=+12.94( +7.89) qk=+12.13(q3) |  IN rk=    8 qk= +6.71(mx  +6.87) |  +12.13 | IN_TOPK_TARGET_WIN *
+    L22 h1 128 |  IN rk=    8 idx=+12.83( +9.68) qk=+11.71(q0) |  IN rk=   15 qk= +5.33(mx  +5.33) |  +11.71 | IN_TOPK_TARGET_WIN *
+    L22 h2 128 |  IN rk=  112 idx=+10.15(+10.09) qk= +3.08(q3) |  IN rk=   90 qk= +0.25(mx  +0.25) |   +3.86 | IN_TOPK_TARGET_WIN *
+    L22 h3 128 |  IN rk=    2 idx=+17.51(+12.61) qk=+10.73(q1) |  IN rk=   19 qk= +2.70(mx  +5.52) |  +10.73 | IN_TOPK_TARGET_WIN *
+    L23 h0 128 |  IN rk=    2 idx=+15.88(+13.16) qk= -4.93(q2) |  IN rk=   10 qk= -1.29(mx  -1.29) |   -1.63 | IN_TOPK_ATTN_LOSS *
+    L23 h1 128 |  IN rk=    4 idx=+12.08( +7.70) qk= +7.85(q4) |  IN rk=   14 qk= +4.09(mx  +4.09) |   +7.85 | IN_TOPK_TARGET_WIN *
+    L23 h2 128 |  IN rk=    5 idx=+10.86( +7.15) qk= -0.82(q0) |  IN rk=    2 qk= -2.85(mx  +6.11) |   -0.82 | IN_TOPK_TARGET_WIN *
+    L24 h1 128 | OUT rk=  496 idx= +8.29( +9.12) qk= -8.17(q3) | OUT rk=  350 qk= -5.65(mx  -2.49) |   -5.48 | INDEX_MISS_LOWER_QK *
+    L24 h2 128 | OUT rk=  292 idx= +6.23( +6.80) qk= -7.81(q0) | OUT rk=  267 qk= -5.04(mx  -3.82) |   -3.84 | INDEX_MISS_LOWER_QK *
+    L24 h3 128 |  IN rk=    8 idx=+10.40( +7.46) qk= +3.55(q5) |  IN rk=    9 qk= +1.30(mx  +4.58) |   +3.81 | IN_TOPK_TARGET_WIN *
+    L25 h1 128 |  IN rk=    2 idx=+15.03(+11.37) qk= +8.18(q5) |  IN rk=    8 qk= +4.95(mx  +5.01) |   +8.18 | IN_TOPK_TARGET_WIN *
+    L25 h2 128 | OUT rk=  294 idx= +7.09( +7.67) qk= +2.81(q1) |  IN rk=   49 qk=+14.87(mx +14.87) |  +15.91 | INDEX_MISS_LOWER_QK *
+    L25 h3 128 |  IN rk=    2 idx= +9.14( +5.24) qk= -5.48(q3) |  IN rk=   12 qk= -2.56(mx  +3.04) |   -1.82 | IN_TOPK_ATTN_LOSS *
+    L26 h0 128 |  IN rk=    9 idx=+14.30(+11.92) qk= +2.58(q0) |  IN rk=    2 qk= +4.33(mx  +4.87) |   +4.33 | IN_TOPK_ATTN_LOSS *
+    L26 h1 128 | OUT rk=  437 idx= +7.60( +8.17) qk=-11.31(q1) |  IN rk=   84 qk= -3.39(mx  +1.36) |   -4.49 | INDEX_MISS_LOWER_QK *
+    L26 h2 128 |  IN rk=    8 idx=+13.01(+10.09) qk= +4.54(q1) |  IN rk=   10 qk= +2.75(mx  +3.67) |   +4.54 | IN_TOPK_TARGET_WIN *
+    L26 h3 128 |  IN rk=    1 idx=+12.65( +7.73) qk= +0.93(q0) |  IN rk=   13 qk= -0.50(mx  +4.14) |   +1.94 | IN_TOPK_TARGET_WIN *
+    L27 h0 128 |  IN rk=    7 idx=+12.01(+10.19) qk= -0.86(q0) |  IN rk=   35 qk= +2.85(mx  +3.41) |   +3.08 | IN_TOPK_ATTN_LOSS *
+    L27 h2 128 |  IN rk=    5 idx=+12.74(+10.77) qk= +2.58(q5) |  IN rk=    8 qk= +2.65(mx  +5.47) |   +4.35 | IN_TOPK_ATTN_LOSS *
+    L27 h3 128 |  IN rk=   14 idx=+10.15( +9.06) qk= +4.54(q1) |  IN rk=   44 qk= +5.13(mx  +5.51) |   +5.61 | IN_TOPK_ATTN_LOSS *
+  [RESUMEN #4] global: tgt IN 73/112 (rk med=69, mín=1), dst IN 74/112 (rk med=77, mín=1)
+  [RESUMEN #4] capas 12–24: tgt IN 42/52 (rk med=46, mín=2), dst IN 43/52 (rk med=60, mín=1)
+  [RESUMEN #4] cabezas activas (*, ΔtopK ≥ -2): INDEX_MISS_WOULD_WIN=1 · INDEX_MISS_LOWER_QK=20 · IN_TOPK_ATTN_LOSS=31 · IN_TOPK_TARGET_WIN=32
+  profundidad  35.0 % · esperado 6128320 · cifras 9795465      · fallo
+  [PROBE aguja #5 'icy-lantern' 35.0% esperado=6128320 generado=9795465 (FALLO) | blks=11464..=11465]
+  [vs distractor #4 'icy-tunnel' 29.0% val=9795465 | blks=9498..=9499 | nb_far=32701]
+    L  hv   K | objetivo (tokidx + q·k)                      | distractor (tokidx + q·k)              | topK_max | veredicto
+    L00 h2 128 | OUT rk=26991 idx= +1.38( +2.67) qk=+337.75(q4) | OUT rk= 1742 qk=+338.72(mx +3067.56) | +339.30 | INDEX_MISS_LOWER_QK *
+    L01 h2 128 | OUT rk=28586 idx= +0.51( +1.09) qk= +9.86(q2) | OUT rk=18659 qk= +5.69(mx  +8.43) |  +11.38 | INDEX_MISS_WOULD_WIN *
+    L02 h0 128 | OUT rk= 3162 idx= +3.92( +4.35) qk= +3.69(q4) | OUT rk=  192 qk= +0.80(mx  +4.21) |   +4.78 | INDEX_MISS_WOULD_WIN *
+    L02 h1 128 | OUT rk= 1782 idx= +1.96( +2.41) qk=+16.23(q2) | OUT rk= 1206 qk= +8.77(mx +11.65) |  +17.11 | INDEX_MISS_WOULD_WIN *
+    L02 h3 128 |  IN rk=   17 idx= +5.09( +3.53) qk= +4.26(q4) |  IN rk=    2 qk= -3.64(mx  +8.38) |   +4.31 | IN_TOPK_TARGET_WIN *
+    L03 h0 128 | OUT rk= 9242 idx= +2.13( +3.00) qk= +8.91(q0) | OUT rk=  623 qk= +5.71(mx  +9.33) |  +10.73 | INDEX_MISS_WOULD_WIN *
+    L03 h3 128 | OUT rk= 8390 idx= +1.23( +2.05) qk= +4.65(q2) | OUT rk= 3161 qk= -2.96(mx  +0.93) |   +6.01 | INDEX_MISS_WOULD_WIN *
+    L04 h1 128 |  IN rk=    6 idx= +8.78( +4.38) qk= -3.19(q2) |  IN rk=    4 qk= -7.44(mx  +0.93) |   -3.19 | IN_TOPK_TARGET_WIN *
+    L05 h0 128 |  IN rk=    2 idx= +4.81( +3.56) qk= -8.31(q1) |  IN rk=   13 qk=-15.97(mx  -6.49) |   -6.78 | IN_TOPK_TARGET_WIN *
+    L05 h1 128 |  IN rk=    3 idx= +4.58( +3.86) qk= -3.74(q4) |  IN rk=    8 qk= -5.49(mx  -5.49) |   -3.50 | IN_TOPK_TARGET_WIN *
+    L05 h2 128 |  IN rk=   10 idx= +5.41( +4.02) qk= -3.19(q6) |  IN rk=   23 qk= -1.41(mx  -0.38) |   -1.15 | IN_TOPK_ATTN_LOSS *
+    L05 h3 128 |  IN rk=    2 idx= +5.97( +4.27) qk= -2.81(q0) |  IN rk=   19 qk= -4.17(mx  -4.17) |   -2.29 | IN_TOPK_TARGET_WIN *
+    L06 h1 128 | OUT rk= 1188 idx= +4.01( +4.74) qk= -6.74(q0) | OUT rk= 1734 qk= -9.31(mx  -3.26) |   -5.15 | INDEX_MISS_WOULD_WIN *
+    L06 h3 128 | OUT rk=  902 idx= +2.13( +2.52) qk= -0.55(q2) | OUT rk=  717 qk= -3.37(mx  -2.74) |   +1.18 | INDEX_MISS_WOULD_WIN *
+    L07 h0 128 |  IN rk=    9 idx= +4.69( +3.57) qk= -0.78(q6) |  IN rk=    1 qk= -1.85(mx  -1.85) |   -0.78 | IN_TOPK_TARGET_WIN *
+    L07 h2 128 |  IN rk=   81 idx= +3.40( +3.31) qk= -6.59(q1) |  IN rk=    1 qk= -5.24(mx  -5.24) |   -4.77 | IN_TOPK_ATTN_LOSS *
+    L07 h3 128 | OUT rk=  789 idx= +3.00( +3.43) qk= +4.13(q5) | OUT rk=  332 qk= +3.02(mx  +4.13) |   +5.78 | INDEX_MISS_WOULD_WIN *
+    L08 h0 128 | OUT rk=  164 idx= +6.77( +6.82) qk= -2.19(q4) |  IN rk=   52 qk= -3.45(mx  -3.45) |   -1.35 | INDEX_MISS_WOULD_WIN *
+    L08 h1 128 |  IN rk=   14 idx= +4.83( +4.15) qk= -2.72(q6) |  IN rk=    8 qk= -4.51(mx  -4.51) |   -1.08 | IN_TOPK_TARGET_WIN *
+    L08 h3 128 |  IN rk=   11 idx= +8.50( +5.11) qk= -1.74(q3) |  IN rk=    6 qk= -4.27(mx  +0.89) |   -1.74 | IN_TOPK_TARGET_WIN *
+    L09 h0 128 |  IN rk=    4 idx= +6.87( +4.28) qk= -4.14(q3) |  IN rk=   13 qk= -6.24(mx  +0.04) |   -3.09 | IN_TOPK_TARGET_WIN *
+    L09 h1 128 |  IN rk=    8 idx= +6.35( +3.61) qk= +8.38(q1) |  IN rk=    1 qk= +8.04(mx  +8.04) |   +8.38 | IN_TOPK_TARGET_WIN *
+    L09 h2 128 |  IN rk=    5 idx= +4.65( +4.12) qk= -1.47(q3) |  IN rk=    1 qk= -0.71(mx  -0.71) |   +1.22 | IN_TOPK_ATTN_LOSS *
+    L09 h3 128 |  IN rk=   11 idx= +6.41( +5.37) qk= -1.56(q5) |  IN rk=    3 qk= -4.51(mx  +0.35) |   +0.31 | IN_TOPK_TARGET_WIN *
+    L11 h1 128 |  IN rk=    8 idx= +5.89( +4.14) qk= -6.25(q2) |  IN rk=    1 qk=-12.21(mx  -5.86) |   -4.96 | IN_TOPK_TARGET_WIN *
+    L11 h3 128 |  IN rk=   14 idx= +8.31( +5.24) qk= -2.20(q2) |  IN rk=    6 qk= -6.19(mx  +3.97) |   -2.20 | IN_TOPK_TARGET_WIN *
+    L12 h0 256 | OUT rk= 2153 idx= +3.57( +4.52) qk= +6.81(q2) | OUT rk= 2395 qk= +5.56(mx +14.97) |  +12.62 | INDEX_MISS_WOULD_WIN
+    L12 h1 256 |  IN rk=  137 idx= +6.61( +5.25) qk= +7.29(q0) |  IN rk=  142 qk= +3.88(mx  +3.88) |   +8.80 | IN_TOPK_TARGET_WIN *
+    L12 h2 256 |  IN rk=  130 idx= +7.08( +4.79) qk= +6.28(q2) |  IN rk=  107 qk= +3.83(mx  +5.71) |   +6.34 | IN_TOPK_TARGET_WIN *
+    L12 h3 256 |  IN rk=   15 idx= +6.90( +4.19) qk= +2.90(q3) |  IN rk=   26 qk= +4.26(mx  +4.26) |   +5.81 | IN_TOPK_ATTN_LOSS *
+    L13 h0 256 |  IN rk=  123 idx= +7.91( +7.29) qk=+11.39(q4) |  IN rk=  127 qk=+14.79(mx +19.98) |  +15.03 | IN_TOPK_ATTN_LOSS *
+    L13 h1 256 |  IN rk=  162 idx= +4.50( +4.05) qk= +3.95(q4) |  IN rk=  139 qk= +2.15(mx  +2.15) |   +5.70 | IN_TOPK_TARGET_WIN *
+    L13 h2 256 |  IN rk=   89 idx= +8.13( +7.18) qk= +7.50(q3) |  IN rk=   37 qk= +8.33(mx +13.05) |   +8.33 | IN_TOPK_ATTN_LOSS *
+    L13 h3 256 | OUT rk=  416 idx= +6.24( +6.66) qk= +6.43(q4) | OUT rk=  410 qk= +8.92(mx  +8.92) |  +12.74 | INDEX_MISS_LOWER_QK
+    L14 h0 256 |  IN rk=   13 idx=+11.49( +7.40) qk= +6.67(q0) |  IN rk=    3 qk= +7.54(mx  +7.54) |   +7.54 | IN_TOPK_ATTN_LOSS *
+    L14 h1 256 |  IN rk=    2 idx= +9.85( +5.98) qk=+35.26(q0) |  IN rk=   26 qk=+33.36(mx +33.36) |  +35.26 | IN_TOPK_TARGET_WIN *
+    L14 h2 256 |  IN rk=  234 idx= +7.10( +7.01) qk= +9.65(q1) |  IN rk=  246 qk= +9.20(mx  +9.20) |  +10.60 | IN_TOPK_TARGET_WIN *
+    L14 h3 256 |  IN rk=   20 idx= +8.07( +6.94) qk= +5.40(q2) |  IN rk=    6 qk= +3.46(mx  +7.48) |   +5.49 | IN_TOPK_TARGET_WIN *
+    L15 h0 256 |  IN rk=  189 idx= +5.96( +5.65) qk= +2.94(q4) |  IN rk=  184 qk= +4.71(mx  +4.75) |   +8.10 | IN_TOPK_ATTN_LOSS
+    L15 h1 256 |  IN rk=  163 idx= +3.50( +2.93) qk= -4.49(q0) |  IN rk=  155 qk= -8.78(mx  -8.78) |   +0.46 | IN_TOPK_TARGET_WIN
+    L15 h2 256 |  IN rk=   16 idx= +9.10( +6.41) qk= +7.34(q0) |  IN rk=    8 qk= +4.49(mx  +9.39) |   +7.68 | IN_TOPK_TARGET_WIN *
+    L15 h3 256 |  IN rk=  159 idx= +5.53( +5.07) qk=+35.94(q3) |  IN rk=  168 qk=+34.15(mx +34.15) |  +36.18 | IN_TOPK_TARGET_WIN *
+    L16 h0 256 |  IN rk=    2 idx=+11.35( +8.20) qk=+18.71(q5) |  IN rk=   46 qk=+17.00(mx +41.83) |  +18.71 | IN_TOPK_TARGET_WIN *
+    L16 h1 256 |  IN rk=    1 idx=+10.15( +5.98) qk=+18.31(q0) |  IN rk=   12 qk=+19.31(mx +19.31) |  +19.31 | IN_TOPK_ATTN_LOSS *
+    L16 h2 256 |  IN rk=    1 idx=+16.75(+10.11) qk=+27.30(q0) |  IN rk=    5 qk=+27.42(mx +29.60) |  +27.42 | IN_TOPK_ATTN_LOSS *
+    L16 h3 256 |  IN rk=   80 idx= +8.39( +6.26) qk=+18.73(q6) |  IN rk=  113 qk=+19.45(mx +19.82) |  +20.96 | IN_TOPK_ATTN_LOSS *
+    L17 h0 256 |  IN rk=  171 idx= +6.19( +5.56) qk=+24.12(q0) |  IN rk=  150 qk=+23.03(mx +23.03) |  +28.47 | IN_TOPK_TARGET_WIN
+    L17 h1 256 |  IN rk=    4 idx=+10.19( +5.86) qk=+20.13(q1) |  IN rk=   13 qk=+18.01(mx +18.01) |  +20.54 | IN_TOPK_TARGET_WIN *
+    L17 h2 256 |  IN rk=   46 idx=+10.68( +7.69) qk=+23.38(q4) |  IN rk=   72 qk=+22.85(mx +22.85) |  +23.38 | IN_TOPK_TARGET_WIN *
+    L17 h3 256 |  IN rk=   47 idx= +8.76( +7.09) qk=+13.41(q3) |  IN rk=   59 qk=+13.80(mx +13.80) |  +13.98 | IN_TOPK_ATTN_LOSS *
+    L18 h0 256 | OUT rk=  543 idx= +6.06( +6.60) qk= +2.11(q1) | OUT rk= 1952 qk= -1.74(mx  +1.42) |   +8.70 | INDEX_MISS_WOULD_WIN
+    L18 h1 256 |  IN rk=  131 idx=+10.49( +9.06) qk=+14.14(q3) |  IN rk=  146 qk=+14.15(mx +20.94) |  +15.28 | IN_TOPK_ATTN_LOSS *
+    L18 h2 256 |  IN rk=    2 idx=+11.70( +9.06) qk= +9.89(q5) |  IN rk=    5 qk= +9.15(mx +18.65) |  +10.47 | IN_TOPK_TARGET_WIN *
+    L18 h3 256 |  IN rk=  143 idx= +6.21( +5.49) qk= +0.30(q5) |  IN rk=  203 qk= -1.43(mx  +1.04) |   +2.66 | IN_TOPK_TARGET_WIN
+    L19 h0 256 |  IN rk=    9 idx=+12.41(+10.91) qk= +8.66(q6) |  IN rk=   26 qk=+10.29(mx +10.29) |  +10.29 | IN_TOPK_ATTN_LOSS *
+    L19 h1 256 | OUT rk= 3728 idx= +5.08( +6.43) qk= +6.24(q4) | OUT rk= 3365 qk= +1.86(mx  +1.86) |   +9.50 | INDEX_MISS_WOULD_WIN
+    L19 h2 256 |  IN rk=    1 idx=+15.58( +9.28) qk=+35.84(q1) |  IN rk=    4 qk=+36.87(mx +36.87) |  +36.87 | IN_TOPK_ATTN_LOSS *
+    L19 h3 256 |  IN rk=   23 idx=+13.01(+10.82) qk=+21.24(q0) |  IN rk=    3 qk=+20.52(mx +32.95) |  +21.24 | IN_TOPK_TARGET_WIN *
+    L20 h0 256 | OUT rk= 3829 idx= +4.38( +6.45) qk= +7.30(q5) | OUT rk= 3620 qk= +2.74(mx  +3.54) |  +10.05 | INDEX_MISS_WOULD_WIN
+    L20 h1 256 |  IN rk=   25 idx= +6.64( +5.32) qk=+15.15(q1) |  IN rk=   28 qk=+13.75(mx +13.75) |  +15.60 | IN_TOPK_TARGET_WIN *
+    L20 h2 256 |  IN rk=   72 idx=+11.03( +8.08) qk=+14.30(q3) |  IN rk=   71 qk=+13.79(mx +13.79) |  +14.30 | IN_TOPK_TARGET_WIN *
+    L20 h3 256 |  IN rk=   11 idx= +9.50( +6.92) qk=+10.63(q0) |  IN rk=    4 qk= +9.60(mx +10.42) |  +10.63 | IN_TOPK_TARGET_WIN *
+    L21 h0 128 |  IN rk=    8 idx=+12.50( +8.69) qk= +5.69(q5) |  IN rk=   16 qk= +5.82(mx  +5.82) |   +5.82 | IN_TOPK_ATTN_LOSS *
+    L21 h1 128 |  IN rk=    1 idx=+10.63( +7.96) qk= -1.19(q0) |  IN rk=    8 qk= +0.76(mx  +1.88) |   +0.76 | IN_TOPK_ATTN_LOSS *
+    L21 h2 128 |  IN rk=   15 idx= +7.64( +4.80) qk= +8.81(q0) |  IN rk=    3 qk= +9.01(mx  +9.01) |   +9.01 | IN_TOPK_ATTN_LOSS *
+    L21 h3 128 |  IN rk=   15 idx=+15.28(+11.37) qk= +0.53(q3) |  IN rk=    6 qk= -0.83(mx  +7.75) |   +0.53 | IN_TOPK_TARGET_WIN *
+    L22 h0 128 |  IN rk=    2 idx=+11.92( +7.30) qk= +5.27(q0) |  IN rk=    4 qk= +3.92(mx +12.83) |   +5.27 | IN_TOPK_TARGET_WIN *
+    L22 h1 128 |  IN rk=    4 idx=+12.76( +9.16) qk=+11.63(q0) |  IN rk=    8 qk=+11.57(mx +11.57) |  +11.63 | IN_TOPK_TARGET_WIN *
+    L22 h2 128 |  IN rk=   58 idx=+10.59(+10.20) qk= +3.66(q3) |  IN rk=  115 qk= +3.18(mx  +3.18) |   +3.66 | IN_TOPK_TARGET_WIN *
+    L22 h3 128 |  IN rk=   10 idx=+15.66(+12.12) qk= +7.29(q1) |  IN rk=    2 qk= +9.80(mx +12.39) |   +9.80 | IN_TOPK_ATTN_LOSS *
+    L23 h0 128 |  IN rk=    1 idx=+17.24(+14.23) qk= -3.48(q0) |  IN rk=    2 qk= -5.54(mx  -2.30) |   -3.48 | IN_TOPK_TARGET_WIN *
+    L23 h1 128 |  IN rk=    1 idx=+12.31( +7.49) qk= +3.55(q1) |  IN rk=    4 qk= +1.27(mx  +8.11) |   +3.55 | IN_TOPK_TARGET_WIN *
+    L23 h2 128 |  IN rk=    3 idx=+11.51( +7.39) qk= +5.83(q4) |  IN rk=    5 qk= +6.94(mx  +6.94) |   +6.94 | IN_TOPK_ATTN_LOSS *
+    L24 h1 128 | OUT rk=  397 idx= +8.51( +9.25) qk= -4.86(q4) | OUT rk=  426 qk= -5.78(mx  -1.71) |   -3.02 | INDEX_MISS_WOULD_WIN *
+    L24 h3 128 |  IN rk=    4 idx=+11.43( +7.66) qk= +8.36(q0) |  IN rk=    7 qk= +6.38(mx  +6.38) |   +8.36 | IN_TOPK_TARGET_WIN *
+    L25 h1 128 |  IN rk=    1 idx=+15.37(+11.39) qk= +6.37(q0) |  IN rk=    3 qk= +4.31(mx  +8.33) |   +6.37 | IN_TOPK_TARGET_WIN *
+    L25 h3 128 |  IN rk=    1 idx= +9.09( +5.00) qk= +5.85(q4) |  IN rk=    3 qk= +4.98(mx  +4.98) |   +6.11 | IN_TOPK_TARGET_WIN *
+    L26 h0 128 |  IN rk=   14 idx=+14.21(+11.86) qk= +3.40(q2) |  IN rk=    7 qk= +6.13(mx  +6.13) |   +6.13 | IN_TOPK_ATTN_LOSS *
+    L26 h1 128 |  IN rk=    4 idx= +9.68( +8.46) qk= +2.39(q2) | OUT rk=  507 qk= -1.77(mx  -1.59) |   +2.39 | IN_TOPK_TARGET_WIN *
+    L26 h2 128 |  IN rk=    1 idx=+15.11(+10.37) qk= +4.76(q0) |  IN rk=   12 qk= +3.71(mx  +5.42) |   +4.76 | IN_TOPK_TARGET_WIN *
+    L26 h3 128 |  IN rk=    7 idx=+11.67( +7.86) qk= +1.84(q2) |  IN rk=    1 qk= +3.42(mx  +3.60) |   +3.85 | IN_TOPK_ATTN_LOSS *
+    L27 h0 128 |  IN rk=    4 idx=+12.58(+10.51) qk= +4.36(q2) |  IN rk=    7 qk= +2.92(mx  +6.20) |   +4.36 | IN_TOPK_TARGET_WIN *
+    L27 h2 128 |  IN rk=    3 idx=+13.35(+10.84) qk= +4.37(q5) |  IN rk=    5 qk= +2.45(mx  +5.65) |   +4.37 | IN_TOPK_TARGET_WIN *
+    L27 h3 128 |  IN rk=    3 idx=+11.06( +9.34) qk= +4.94(q1) |  IN rk=   16 qk= +4.52(mx  +6.77) |   +5.82 | IN_TOPK_TARGET_WIN *
+  [RESUMEN #5] global: tgt IN 72/112 (rk med=72, mín=1), dst IN 74/112 (rk med=71, mín=1)
+  [RESUMEN #5] capas 12–24: tgt IN 43/52 (rk med=46, mín=1), dst IN 43/52 (rk med=46, mín=2)
+  [RESUMEN #5] cabezas activas (*, ΔtopK ≥ -2): INDEX_MISS_WOULD_WIN=10 · INDEX_MISS_LOWER_QK=1 · IN_TOPK_ATTN_LOSS=21 · IN_TOPK_TARGET_WIN=43
+  profundidad  53.0 % · esperado 9054004 · cifras 9367285      · fallo
+  [PROBE aguja #8 'rapid-yarrow' 53.0% esperado=9054004 generado=9367285 (FALLO) | blks=17362..=17363]
+  [vs distractor #9 'grand-beacon' 59.0% val=9367285 | blks=19328..=19329 | nb_far=32701]
+    L  hv   K | objetivo (tokidx + q·k)                      | distractor (tokidx + q·k)              | topK_max | veredicto
+    L02 h3 128 |  IN rk=    4 idx= +5.32( +3.46) qk= +3.01(q4) |  IN rk=    7 qk= -1.14(mx  +8.34) |   +4.54 | IN_TOPK_TARGET_WIN *
+    L04 h0 128 | OUT rk=  922 idx= +4.23( +4.91) qk= -7.65(q1) | OUT rk=  793 qk= -9.27(mx  -5.58) |   -6.59 | INDEX_MISS_WOULD_WIN *
+    L04 h1 128 |  IN rk=    8 idx= +8.63( +4.40) qk= -8.25(q2) |  IN rk=   11 qk= -3.58(mx  -0.37) |   -3.48 | IN_TOPK_ATTN_LOSS *
+    L05 h1 128 |  IN rk=   19 idx= +4.26( +3.77) qk= -3.93(q2) |  IN rk=   24 qk= -6.53(mx  -5.11) |   -3.40 | IN_TOPK_TARGET_WIN *
+    L05 h2 128 |  IN rk=    8 idx= +5.45( +3.98) qk= +1.44(q5) |  IN rk=    6 qk= -2.72(mx  -2.72) |   +1.45 | IN_TOPK_TARGET_WIN *
+    L05 h3 128 |  IN rk=    4 idx= +5.49( +4.01) qk= -4.25(q0) |  IN rk=   12 qk= -5.14(mx  -5.14) |   -2.61 | IN_TOPK_TARGET_WIN *
+    L06 h1 128 | OUT rk= 1559 idx= +3.91( +4.76) qk= -5.28(q5) | OUT rk=  669 qk= -7.65(mx  -4.55) |   -3.53 | INDEX_MISS_WOULD_WIN *
+    L08 h3 128 |  IN rk=   10 idx= +8.94( +5.30) qk= +1.40(q1) |  IN rk=   12 qk= +0.91(mx  +0.91) |   +1.78 | IN_TOPK_TARGET_WIN *
+    L09 h0 128 |  IN rk=   20 idx= +6.26( +4.69) qk= -3.63(q3) |  IN rk=   13 qk= -6.47(mx  -0.05) |   -2.53 | IN_TOPK_TARGET_WIN *
+    L09 h1 128 |  IN rk=   18 idx= +6.03( +3.77) qk= -8.12(q5) |  IN rk=    4 qk= -3.09(mx  +5.75) |   -1.99 | IN_TOPK_ATTN_LOSS *
+    L09 h2 128 |  IN rk=    9 idx= +4.69( +4.19) qk= -1.01(q4) |  IN rk=   32 qk= +0.80(mx  +0.80) |   +0.80 | IN_TOPK_ATTN_LOSS *
+    L09 h3 128 |  IN rk=    3 idx= +7.14( +5.65) qk= +2.98(q1) |  IN rk=   10 qk= +2.51(mx  +2.51) |   +4.66 | IN_TOPK_TARGET_WIN *
+    L10 h3 128 | OUT rk=10783 idx= +1.15( +2.29) qk= -6.86(q3) | OUT rk= 6358 qk= -6.42(mx  -6.42) |   -4.55 | INDEX_MISS_LOWER_QK *
+    L11 h3 128 |  IN rk=   11 idx= +8.37( +5.26) qk= -1.24(q1) |  IN rk=   10 qk= -5.64(mx  +3.40) |   -0.90 | IN_TOPK_TARGET_WIN *
+    L12 h0 256 | OUT rk= 2771 idx= +3.35( +4.45) qk= +6.42(q6) | OUT rk= 4545 qk= +8.56(mx +16.54) |  +13.41 | INDEX_MISS_LOWER_QK
+    L12 h1 256 |  IN rk=  148 idx= +6.73( +5.64) qk= +4.50(q0) |  IN rk=  139 qk= +5.56(mx  +5.56) |   +8.63 | IN_TOPK_ATTN_LOSS
+    L12 h2 256 |  IN rk=  125 idx= +7.30( +5.10) qk= +5.25(q2) |  IN rk=  146 qk= +4.89(mx  +6.06) |   +6.46 | IN_TOPK_TARGET_WIN *
+    L12 h3 256 |  IN rk=  111 idx= +6.27( +4.34) qk= +4.81(q3) |  IN rk=    4 qk= +4.79(mx  +4.79) |   +6.79 | IN_TOPK_TARGET_WIN *
+    L13 h0 256 |  IN rk=  248 idx= +6.81( +6.78) qk=+11.08(q5) |  IN rk=  256 qk=+12.38(mx +19.30) |  +14.19 | IN_TOPK_ATTN_LOSS *
+    L13 h1 256 |  IN rk=  147 idx= +4.59( +3.79) qk= +2.05(q4) |  IN rk=  146 qk= +0.70(mx  +0.70) |   +4.60 | IN_TOPK_TARGET_WIN
+    L13 h2 256 |  IN rk=  148 idx= +7.75( +7.19) qk=+12.29(q5) |  IN rk=  167 qk=+13.06(mx +13.06) |  +13.55 | IN_TOPK_ATTN_LOSS *
+    L13 h3 256 | OUT rk=  948 idx= +5.50( +6.50) qk= +5.84(q4) | OUT rk=  678 qk= +7.14(mx  +8.62) |  +12.25 | INDEX_MISS_LOWER_QK
+    L14 h0 256 |  IN rk=    9 idx=+11.08( +6.81) qk= +1.07(q1) |  IN rk=    6 qk= -0.66(mx  +4.65) |   +1.07 | IN_TOPK_TARGET_WIN *
+    L14 h1 256 |  IN rk=   26 idx= +8.73( +5.82) qk=+19.10(q4) |  IN rk=   10 qk=+18.06(mx +31.47) |  +20.94 | IN_TOPK_TARGET_WIN *
+    L14 h2 256 |  IN rk=  222 idx= +7.23( +7.07) qk= +7.70(q1) | OUT rk=  284 qk= +6.54(mx  +6.87) |   +8.96 | IN_TOPK_TARGET_WIN *
+    L14 h3 256 |  IN rk=    3 idx= +8.10( +6.40) qk= +3.12(q6) |  IN rk=   14 qk= +4.94(mx  +4.94) |   +6.63 | IN_TOPK_ATTN_LOSS *
+    L15 h0 256 |  IN rk=  161 idx= +6.09( +5.40) qk= +0.83(q4) |  IN rk=  160 qk= -0.20(mx  +2.06) |   +7.30 | IN_TOPK_TARGET_WIN
+    L15 h1 256 |  IN rk=  169 idx= +3.61( +3.16) qk= -4.66(q0) |  IN rk=  151 qk= -9.06(mx  -7.61) |   +0.36 | IN_TOPK_TARGET_WIN
+    L15 h2 256 |  IN rk=    7 idx= +9.52( +6.08) qk= +5.11(q4) |  IN rk=    5 qk= +5.07(mx  +6.97) |   +8.59 | IN_TOPK_TARGET_WIN
+    L15 h3 256 |  IN rk=  127 idx= +5.47( +4.57) qk=+33.90(q3) |  IN rk=  100 qk=+32.44(mx +32.44) |  +33.90 | IN_TOPK_TARGET_WIN *
+    L16 h0 256 |  IN rk=    5 idx=+11.30( +7.79) qk=+39.91(q0) |  IN rk=   20 qk=+37.26(mx +37.26) |  +39.91 | IN_TOPK_TARGET_WIN *
+    L16 h1 256 |  IN rk=   14 idx= +8.72( +5.87) qk=+11.68(q2) |  IN rk=    7 qk=+13.13(mx +19.08) |  +13.13 | IN_TOPK_ATTN_LOSS *
+    L16 h2 256 |  IN rk=   17 idx=+14.93( +9.91) qk=+26.90(q6) |  IN rk=    8 qk=+27.90(mx +27.90) |  +27.90 | IN_TOPK_ATTN_LOSS *
+    L16 h3 256 |  IN rk=   56 idx= +8.60( +6.13) qk=+17.77(q6) |  IN rk=   78 qk=+18.73(mx +18.73) |  +18.99 | IN_TOPK_ATTN_LOSS *
+    L17 h0 256 |  IN rk=  146 idx= +7.15( +5.96) qk=+21.34(q0) |  IN rk=  148 qk=+23.84(mx +23.84) |  +29.33 | IN_TOPK_ATTN_LOSS
+    L17 h1 256 |  IN rk=    9 idx= +9.12( +5.48) qk=+16.72(q1) |  IN rk=    5 qk=+16.83(mx +16.83) |  +19.29 | IN_TOPK_ATTN_LOSS
+    L17 h2 256 |  IN rk=   11 idx=+10.96( +7.53) qk=+21.20(q4) |  IN rk=    5 qk=+21.35(mx +25.08) |  +22.28 | IN_TOPK_ATTN_LOSS *
+    L17 h3 256 |  IN rk=   16 idx=+10.57( +8.20) qk=+10.39(q3) |  IN rk=    7 qk=+10.86(mx +10.86) |  +13.24 | IN_TOPK_ATTN_LOSS
+    L18 h0 256 | OUT rk= 2087 idx= +5.92( +7.31) qk= -1.30(q5) |  IN rk=  208 qk= -0.52(mx  -0.42) |   +9.55 | INDEX_MISS_LOWER_QK
+    L18 h1 256 |  IN rk=  199 idx= +9.59( +9.36) qk=+11.04(q3) |  IN rk=  135 qk=+13.38(mx +13.38) |  +14.50 | IN_TOPK_ATTN_LOSS *
+    L18 h2 256 |  IN rk=   38 idx=+10.97( +8.90) qk=+11.19(q4) |  IN rk=   57 qk=+14.62(mx +14.62) |  +15.76 | IN_TOPK_ATTN_LOSS *
+    L18 h3 256 |  IN rk=  158 idx= +6.07( +5.59) qk= -4.04(q1) |  IN rk=  176 qk= -2.64(mx  +0.18) |   +1.40 | IN_TOPK_ATTN_LOSS
+    L19 h0 256 |  IN rk=   49 idx=+11.86(+11.10) qk=+11.75(q6) |  IN rk=   94 qk=+12.92(mx +12.92) |  +13.68 | IN_TOPK_ATTN_LOSS *
+    L19 h1 256 |  IN rk=  247 idx= +6.14( +6.12) qk= +1.72(q4) | OUT rk= 1977 qk= +2.64(mx  +3.20) |   +9.35 | IN_TOPK_ATTN_LOSS
+    L19 h2 256 |  IN rk=   16 idx=+12.64( +8.91) qk=+33.85(q1) |  IN rk=    6 qk=+34.47(mx +34.47) |  +34.47 | IN_TOPK_ATTN_LOSS *
+    L19 h3 256 |  IN rk=   20 idx=+12.81(+11.11) qk=+19.92(q5) |  IN rk=    2 qk=+21.34(mx +33.51) |  +21.89 | IN_TOPK_ATTN_LOSS *
+    L20 h0 256 | OUT rk= 3045 idx= +5.16( +6.81) qk= +2.73(q6) | OUT rk= 2216 qk= +2.71(mx  +2.71) |   +8.42 | INDEX_MISS_WOULD_WIN
+    L20 h1 256 |  IN rk=   25 idx= +6.36( +4.99) qk= +9.02(q4) |  IN rk=   13 qk= +7.71(mx +12.99) |  +10.72 | IN_TOPK_TARGET_WIN *
+    L20 h2 256 |  IN rk=  102 idx=+11.13( +8.52) qk=+13.32(q3) |  IN rk=  144 qk=+12.86(mx +12.86) |  +13.82 | IN_TOPK_TARGET_WIN *
+    L20 h3 256 |  IN rk=   50 idx= +9.80( +8.00) qk= +6.58(q0) |  IN rk=   13 qk= +6.40(mx  +6.61) |   +8.94 | IN_TOPK_TARGET_WIN
+    L21 h0 128 |  IN rk=    3 idx=+12.78( +9.02) qk= +5.81(q0) |  IN rk=    2 qk= +4.18(mx  +7.61) |   +5.81 | IN_TOPK_TARGET_WIN *
+    L21 h2 128 |  IN rk=    4 idx= +8.17( +4.77) qk= +3.19(q0) |  IN rk=    7 qk= +4.23(mx  +4.23) |   +4.90 | IN_TOPK_ATTN_LOSS *
+    L21 h3 128 |  IN rk=    2 idx=+15.32(+10.45) qk= -1.61(q1) |  IN rk=    7 qk= +3.04(mx +10.01) |   +3.04 | IN_TOPK_ATTN_LOSS *
+    L22 h0 128 |  IN rk=    8 idx=+11.01( +7.40) qk= +4.78(q3) |  IN rk=    5 qk=+11.09(mx +16.34) |  +11.09 | IN_TOPK_ATTN_LOSS *
+    L22 h1 128 |  IN rk=   15 idx=+10.95( +8.10) qk= -1.42(q3) |  IN rk=    6 qk= +1.35(mx  +4.95) |   +1.35 | IN_TOPK_ATTN_LOSS *
+    L22 h2 128 |  IN rk=   11 idx=+10.54( +9.65) qk= -4.21(q1) |  IN rk=   24 qk= -0.86(mx  +4.98) |   -0.86 | IN_TOPK_ATTN_LOSS *
+    L22 h3 128 |  IN rk=   17 idx=+14.86(+12.43) qk= +6.76(q1) |  IN rk=    9 qk= +9.73(mx +10.17) |   +9.73 | IN_TOPK_ATTN_LOSS *
+    L23 h0 128 |  IN rk=   11 idx=+16.57(+14.16) qk= -5.81(q0) |  IN rk=    3 qk= -3.26(mx  +0.23) |   -3.26 | IN_TOPK_ATTN_LOSS *
+    L23 h1 128 |  IN rk=   11 idx=+12.45( +8.61) qk= +0.91(q2) |  IN rk=   10 qk= +2.42(mx  +4.49) |   +2.42 | IN_TOPK_ATTN_LOSS *
+    L23 h2 128 |  IN rk=    6 idx=+12.38( +8.92) qk= +4.66(q5) |  IN rk=   10 qk= +2.83(mx  +4.26) |   +4.66 | IN_TOPK_TARGET_WIN *
+    L24 h1 128 | OUT rk=  222 idx= +8.36( +8.71) qk= -8.77(q3) |  IN rk=   70 qk= -6.34(mx  -1.56) |   -5.20 | INDEX_MISS_LOWER_QK *
+    L24 h3 128 |  IN rk=   11 idx=+11.94( +8.78) qk= -1.69(q1) |  IN rk=    5 qk= -0.83(mx  +6.29) |   -0.74 | IN_TOPK_ATTN_LOSS *
+    L25 h1 128 |  IN rk=   12 idx=+15.75(+12.87) qk= +3.01(q4) |  IN rk=   11 qk= +4.45(mx  +4.45) |   +4.45 | IN_TOPK_ATTN_LOSS *
+    L25 h3 128 |  IN rk=   13 idx= +7.77( +5.28) qk= -3.07(q3) |  IN rk=    9 qk= -1.52(mx  +0.66) |   -1.52 | IN_TOPK_ATTN_LOSS *
+    L26 h0 128 |  IN rk=   16 idx=+14.74(+12.98) qk= +1.29(q0) |  IN rk=   23 qk= +2.46(mx  +3.47) |   +4.25 | IN_TOPK_ATTN_LOSS *
+    L26 h1 128 |  IN rk=   83 idx= +9.08( +8.81) qk= -0.07(q2) |  IN rk=   41 qk= +0.71(mx  +0.71) |   +2.07 | IN_TOPK_ATTN_LOSS *
+    L26 h2 128 |  IN rk=   17 idx=+13.17(+10.80) qk= -0.88(q5) |  IN rk=    2 qk= +1.44(mx  +2.42) |   +2.05 | IN_TOPK_ATTN_LOSS *
+    L26 h3 128 |  IN rk=    4 idx=+12.43( +8.04) qk= -1.97(q6) |  IN rk=   11 qk= -4.95(mx  +2.72) |   -1.97 | IN_TOPK_TARGET_WIN *
+    L27 h0 128 |  IN rk=   10 idx=+12.26(+10.69) qk= +2.02(q2) |  IN rk=   22 qk= +1.75(mx  +3.34) |   +3.17 | IN_TOPK_TARGET_WIN *
+    L27 h2 128 |  IN rk=    5 idx=+13.66(+11.35) qk= +1.07(q6) |  IN rk=    7 qk= +2.47(mx  +3.00) |   +3.79 | IN_TOPK_ATTN_LOSS *
+    L27 h3 128 |  IN rk=   29 idx=+10.50( +9.86) qk= +0.39(q4) |  IN rk=    8 qk= -0.03(mx  +5.72) |   +1.62 | IN_TOPK_TARGET_WIN *
+  [RESUMEN #8] global: tgt IN 74/112 (rk med=81, mín=2), dst IN 74/112 (rk med=70, mín=1)
+  [RESUMEN #8] capas 12–24: tgt IN 44/52 (rk med=49, mín=2), dst IN 44/52 (rk med=24, mín=1)
+  [RESUMEN #8] cabezas activas (*, ΔtopK ≥ -2): INDEX_MISS_WOULD_WIN=2 · INDEX_MISS_LOWER_QK=2 · IN_TOPK_ATTN_LOSS=30 · IN_TOPK_TARGET_WIN=22
+  profundidad  89.0 % · esperado 5098169 · cifras 509816       · fallo
+  [PROBE aguja #14 'keen-beacon' 89.0% esperado=5098169 generado=509816 (FALLO) | blks=29159..=29160]
+  [vs distractor #7 'calm-cobalt' 47.0% val=3431877 | blks=15396..=15397 | nb_far=32701]
+    L  hv   K | objetivo (tokidx + q·k)                      | distractor (tokidx + q·k)              | topK_max | veredicto
+    L00 h0 128 | OUT rk=26038 idx= +3.06( +3.71) qk=+100.10(q6) | OUT rk= 5878 qk=+108.73(mx +272.88) | +106.56 | INDEX_MISS_LOWER_QK *
+    L00 h1 128 | OUT rk= 9950 idx= +1.20( +1.63) qk=+33.02(q2) | OUT rk= 9943 qk=+35.46(mx +613.89) |  +36.36 | INDEX_MISS_LOWER_QK *
+    L00 h2 128 | OUT rk=17996 idx= +1.73( +2.67) qk=+3057.37(q1) | OUT rk= 6563 qk=+3091.05(mx +3091.05) | +3090.14 | INDEX_MISS_LOWER_QK *
+    L00 h3 128 | OUT rk= 9319 idx= +1.00( +1.66) qk=+44.89(q5) | OUT rk= 9310 qk=+52.90(mx +54.97) |  +53.73 | INDEX_MISS_LOWER_QK *
+    L01 h1 128 | OUT rk=18115 idx= +2.58( +3.58) qk= +8.70(q0) | OUT rk=15578 qk=+10.58(mx +14.20) |  +10.62 | INDEX_MISS_LOWER_QK *
+    L01 h3 128 | OUT rk= 7919 idx= +2.00( +2.90) qk= +4.33(q1) | OUT rk= 4769 qk= +5.82(mx  +9.98) |   +6.70 | INDEX_MISS_LOWER_QK *
+    L02 h0 128 | OUT rk=  411 idx= +4.16( +4.30) qk= +1.67(q1) | OUT rk= 1765 qk= +2.12(mx  +7.24) |   +3.48 | INDEX_MISS_LOWER_QK *
+    L02 h1 128 | OUT rk= 5610 idx= +1.71( +2.40) qk=+12.83(q0) | OUT rk= 8095 qk=+15.38(mx +16.14) |  +16.81 | INDEX_MISS_LOWER_QK *
+    L02 h2 128 | OUT rk= 3147 idx= +3.36( +4.18) qk= +1.33(q4) | OUT rk= 7899 qk= +2.92(mx  +7.54) |   +4.32 | INDEX_MISS_LOWER_QK *
+    L02 h3 128 |  IN rk=   15 idx= +4.98( +3.46) qk=+10.14(q5) |  IN rk=    8 qk=+11.08(mx +11.08) |  +11.21 | IN_TOPK_ATTN_LOSS *
+    L03 h0 128 | OUT rk= 5203 idx= +2.22( +2.91) qk=+10.60(q0) | OUT rk= 3006 qk= +9.55(mx +12.01) |  +11.35 | INDEX_MISS_WOULD_WIN *
+    L03 h2 128 | OUT rk= 6054 idx= +2.05( +2.86) qk= +0.69(q4) | OUT rk= 2334 qk= +1.25(mx  +4.56) |   +2.56 | INDEX_MISS_LOWER_QK *
+    L04 h0 128 | OUT rk=  973 idx= +4.23( +4.95) qk= -5.61(q2) | OUT rk=  953 qk=-12.35(mx  -8.24) |   -6.35 | INDEX_MISS_WOULD_WIN *
+    L04 h1 128 |  IN rk=   12 idx= +8.31( +4.29) qk= -5.37(q1) |  IN rk=   15 qk= -2.38(mx  +0.46) |   -2.38 | IN_TOPK_ATTN_LOSS *
+    L04 h3 128 |  IN rk=   54 idx= +1.82( +1.73) qk= -9.07(q3) |  IN rk=   75 qk=-10.62(mx  -7.99) |   -7.51 | IN_TOPK_TARGET_WIN *
+    L05 h0 128 |  IN rk=   20 idx= +4.41( +3.68) qk= -4.53(q5) |  IN rk=   19 qk= -1.62(mx  -1.62) |   -1.46 | IN_TOPK_ATTN_LOSS *
+    L05 h1 128 |  IN rk=   22 idx= +4.16( +3.74) qk= -6.46(q3) |  IN rk=   15 qk= -7.38(mx  -6.05) |   -6.02 | IN_TOPK_TARGET_WIN *
+    L05 h2 128 |  IN rk=   13 idx= +5.35( +4.02) qk= -4.60(q3) |  IN rk=   10 qk= -4.09(mx  -2.17) |   -3.69 | IN_TOPK_ATTN_LOSS *
+    L05 h3 128 |  IN rk=   17 idx= +5.36( +4.15) qk= -6.76(q3) |  IN rk=    3 qk= -9.79(mx  -3.62) |   -6.32 | IN_TOPK_TARGET_WIN *
+    L06 h1 128 | OUT rk=  682 idx= +4.31( +4.83) qk= -5.88(q5) | OUT rk= 2000 qk= -3.86(mx  -2.26) |   -3.34 | INDEX_MISS_LOWER_QK *
+    L06 h2 128 | OUT rk=  903 idx= +1.75( +2.12) qk= +9.43(q4) | OUT rk= 2083 qk=+11.38(mx +11.38) |  +13.12 | INDEX_MISS_LOWER_QK *
+    L07 h0 128 |  IN rk=   15 idx= +4.40( +3.52) qk= -1.99(q6) |  IN rk=    3 qk= -3.76(mx  -3.76) |   -0.77 | IN_TOPK_TARGET_WIN *
+    L07 h1 128 |  IN rk=   73 idx= +3.13( +3.05) qk= -2.63(q3) | OUT rk=  455 qk= -3.06(mx  -3.06) |   -1.29 | IN_TOPK_TARGET_WIN *
+    L07 h2 128 |  IN rk=   36 idx= +3.52( +3.30) qk= -5.35(q1) |  IN rk=   48 qk= -5.13(mx  -3.13) |   -4.02 | IN_TOPK_ATTN_LOSS *
+    L07 h3 128 | OUT rk=  702 idx= +2.99( +3.38) qk= +6.48(q2) | OUT rk= 1497 qk= +4.04(mx  +4.93) |   +6.46 | INDEX_MISS_WOULD_WIN *
+    L08 h0 128 | OUT rk=  177 idx= +7.29( +7.39) qk= -6.34(q6) |  IN rk=   38 qk= -3.55(mx  -2.07) |   -3.55 | INDEX_MISS_LOWER_QK *
+    L08 h1 128 |  IN rk=   24 idx= +5.43( +4.89) qk= -4.75(q5) |  IN rk=   63 qk= -9.20(mx  -6.10) |   -4.22 | IN_TOPK_TARGET_WIN *
+    L08 h3 128 |  IN rk=   14 idx= +8.33( +5.48) qk= +0.95(q1) |  IN rk=    3 qk= +0.44(mx  +1.71) |   +1.05 | IN_TOPK_TARGET_WIN *
+    L09 h0 128 |  IN rk=    8 idx= +7.20( +5.07) qk= -0.01(q0) |  IN rk=    1 qk= -3.60(mx  +3.39) |   -0.01 | IN_TOPK_TARGET_WIN *
+    L09 h1 128 |  IN rk=   15 idx= +6.24( +3.89) qk= +9.15(q1) |  IN rk=   16 qk= +5.87(mx  +5.87) |   +9.32 | IN_TOPK_TARGET_WIN *
+    L09 h2 128 |  IN rk=   19 idx= +4.51( +4.08) qk= -0.71(q4) |  IN rk=    8 qk= -0.04(mx  -0.04) |   +0.73 | IN_TOPK_ATTN_LOSS *
+    L09 h3 128 |  IN rk=   18 idx= +6.19( +5.48) qk= -2.77(q5) |  IN rk=    1 qk= -0.58(mx  +3.00) |   +0.13 | IN_TOPK_ATTN_LOSS *
+    L10 h0 128 |  IN rk=    1 idx= +7.33( +4.85) qk= +7.70(q6) |  IN rk=   20 qk= +8.27(mx +14.24) |   +9.80 | IN_TOPK_ATTN_LOSS *
+    L10 h1 128 | OUT rk= 1206 idx= +2.26( +2.79) qk= -4.58(q6) | OUT rk=  636 qk=-12.63(mx  -7.77) |   -6.44 | INDEX_MISS_WOULD_WIN *
+    L10 h2 128 |  IN rk=   71 idx= +5.80( +5.59) qk= -2.59(q5) | OUT rk=  147 qk= -2.84(mx  -2.84) |   -1.03 | IN_TOPK_TARGET_WIN *
+    L11 h0 128 |  IN rk=   51 idx= +3.77( +3.40) qk= -6.29(q0) |  IN rk=   24 qk= -3.92(mx  -3.92) |   -3.11 | IN_TOPK_ATTN_LOSS *
+    L11 h1 128 |  IN rk=   19 idx= +6.06( +4.46) qk= -9.20(q0) |  IN rk=    2 qk= -5.97(mx  -1.45) |   -5.97 | IN_TOPK_ATTN_LOSS *
+    L11 h2 128 | OUT rk= 1090 idx= +2.21( +2.82) qk= -8.80(q6) | OUT rk= 1379 qk= -3.48(mx  -3.48) |   -2.21 | INDEX_MISS_LOWER_QK *
+    L11 h3 128 |  IN rk=    3 idx= +9.00( +4.96) qk= -2.54(q1) |  IN rk=   13 qk= -1.14(mx  +3.70) |   -0.55 | IN_TOPK_ATTN_LOSS *
+    L12 h0 256 | OUT rk= 1567 idx= +3.59( +4.39) qk=+13.80(q3) | OUT rk= 1848 qk= +5.32(mx +19.20) |  +13.97 | INDEX_MISS_WOULD_WIN *
+    L12 h1 256 |  IN rk=  130 idx= +6.92( +5.00) qk= +8.22(q0) |  IN rk=  128 qk= +7.28(mx  +7.28) |   +9.95 | IN_TOPK_TARGET_WIN *
+    L12 h2 256 |  IN rk=   29 idx= +7.84( +4.85) qk= +9.98(q6) |  IN rk=  126 qk= +4.21(mx  +5.03) |   +9.98 | IN_TOPK_TARGET_WIN *
+    L12 h3 256 |  IN rk=    9 idx= +7.52( +4.34) qk= -1.62(q5) |  IN rk=   11 qk= -4.97(mx  +1.84) |   -1.62 | IN_TOPK_TARGET_WIN *
+    L13 h0 256 |  IN rk=  245 idx= +6.49( +6.47) qk=+11.74(q4) |  IN rk=  182 qk=+11.85(mx +24.25) |  +14.05 | IN_TOPK_ATTN_LOSS
+    L13 h1 256 |  IN rk=  144 idx= +4.23( +3.39) qk= +3.15(q4) |  IN rk=  175 qk= +3.41(mx  +4.68) |   +5.62 | IN_TOPK_ATTN_LOSS
+    L13 h2 256 |  IN rk=  112 idx= +7.55( +6.69) qk= +4.69(q4) |  IN rk=  135 qk= +6.31(mx +10.80) |   +6.90 | IN_TOPK_ATTN_LOSS *
+    L13 h3 256 | OUT rk=  408 idx= +6.39( +6.77) qk= +9.17(q4) | OUT rk=  943 qk= +8.25(mx  +9.11) |  +12.15 | INDEX_MISS_WOULD_WIN
+    L14 h0 256 |  IN rk=    3 idx=+11.37( +6.64) qk= +3.42(q3) |  IN rk=   14 qk= +2.97(mx  +2.97) |   +3.89 | IN_TOPK_TARGET_WIN *
+    L14 h1 256 |  IN rk=    5 idx= +9.22( +5.51) qk=+16.62(q4) |  IN rk=    6 qk=+17.42(mx +31.46) |  +18.34 | IN_TOPK_ATTN_LOSS *
+    L14 h2 256 |  IN rk=  219 idx= +7.17( +6.97) qk= +8.64(q1) |  IN rk=  185 qk= +7.72(mx  +7.72) |   +9.07 | IN_TOPK_TARGET_WIN *
+    L14 h3 256 |  IN rk=    6 idx= +8.27( +6.74) qk= +7.80(q6) |  IN rk=    5 qk= +8.93(mx  +8.93) |   +8.93 | IN_TOPK_ATTN_LOSS *
+    L15 h0 256 |  IN rk=  152 idx= +6.42( +5.52) qk= +5.32(q1) |  IN rk=  171 qk= +7.32(mx  +7.32) |   +8.87 | IN_TOPK_ATTN_LOSS *
+    L15 h1 256 |  IN rk=  154 idx= +3.84( +3.04) qk= -4.10(q2) |  IN rk=  201 qk= -4.34(mx  -4.21) |   +0.50 | IN_TOPK_TARGET_WIN
+    L15 h2 256 |  IN rk=   11 idx= +9.13( +5.73) qk= +8.39(q0) |  IN rk=   14 qk= +7.24(mx  +9.76) |   +8.39 | IN_TOPK_TARGET_WIN *
+    L15 h3 256 |  IN rk=  148 idx= +5.75( +5.23) qk=+17.67(q2) |  IN rk=  237 qk=+11.62(mx +33.11) |  +17.86 | IN_TOPK_TARGET_WIN *
+    L16 h0 256 |  IN rk=    1 idx=+11.55( +7.94) qk=+39.29(q0) |  IN rk=    8 qk=+40.13(mx +40.13) |  +40.13 | IN_TOPK_ATTN_LOSS *
+    L16 h1 256 |  IN rk=   10 idx= +9.01( +5.84) qk=+19.02(q0) |  IN rk=    7 qk=+18.30(mx +18.30) |  +19.02 | IN_TOPK_TARGET_WIN *
+    L16 h2 256 |  IN rk=    7 idx=+14.76( +9.21) qk=+18.01(q4) |  IN rk=    5 qk=+20.16(mx +25.97) |  +20.16 | IN_TOPK_ATTN_LOSS *
+    L16 h3 256 |  IN rk=  154 idx= +7.17( +6.16) qk=+22.17(q5) |  IN rk=  140 qk=+19.12(mx +19.12) |  +22.17 | IN_TOPK_TARGET_WIN *
+    L17 h0 256 |  IN rk=  132 idx= +6.93( +5.72) qk=+24.59(q0) |  IN rk=  150 qk=+29.19(mx +29.19) |  +29.19 | IN_TOPK_ATTN_LOSS *
+    L17 h1 256 |  IN rk=    3 idx= +9.81( +5.51) qk=+14.78(q3) |  IN rk=   11 qk=+13.39(mx +17.99) |  +14.78 | IN_TOPK_TARGET_WIN *
+    L17 h2 256 |  IN rk=    9 idx=+10.33( +7.21) qk=+19.23(q1) |  IN rk=   31 qk=+16.60(mx +20.11) |  +19.23 | IN_TOPK_TARGET_WIN *
+    L17 h3 256 |  IN rk=   15 idx= +9.82( +7.62) qk= +8.26(q5) |  IN rk=   32 qk= +8.79(mx +12.68) |   +8.79 | IN_TOPK_ATTN_LOSS *
+    L18 h0 256 | OUT rk= 2514 idx= +5.42( +6.84) qk= +4.42(q0) | OUT rk= 1806 qk= +2.76(mx  +3.25) |   +9.11 | INDEX_MISS_WOULD_WIN
+    L18 h1 256 |  IN rk=  132 idx=+10.02( +9.02) qk=+12.59(q3) |  IN rk=  121 qk=+11.90(mx +53.13) |  +12.59 | IN_TOPK_TARGET_WIN *
+    L18 h2 256 |  IN rk=   33 idx=+10.43( +8.64) qk= +9.57(q5) |  IN rk=  141 qk= +9.46(mx +15.68) |  +10.22 | IN_TOPK_TARGET_WIN *
+    L18 h3 256 |  IN rk=  144 idx= +6.13( +5.42) qk= +3.94(q2) |  IN rk=  220 qk= +3.06(mx  +3.06) |   +4.96 | IN_TOPK_TARGET_WIN *
+    L19 h0 256 |  IN rk=   86 idx=+10.67(+10.18) qk= +3.95(q2) |  IN rk=  185 qk= +3.95(mx +16.29) |   +6.09 | IN_TOPK_ATTN_LOSS
+    L19 h1 256 |  IN rk=  153 idx= +7.19( +6.72) qk= +8.42(q4) | OUT rk= 3124 qk= +4.15(mx  +4.15) |   +8.99 | IN_TOPK_TARGET_WIN *
+    L19 h2 256 |  IN rk=    2 idx=+12.86( +8.79) qk=+26.55(q6) |  IN rk=   18 qk=+24.14(mx +29.43) |  +26.55 | IN_TOPK_TARGET_WIN *
+    L19 h3 256 |  IN rk=    3 idx=+12.97(+10.39) qk=+20.64(q5) |  IN rk=    2 qk=+21.33(mx +31.66) |  +22.52 | IN_TOPK_ATTN_LOSS *
+    L20 h0 256 | OUT rk= 1554 idx= +5.37( +6.41) qk= +6.16(q5) | OUT rk= 1585 qk= +7.77(mx  +7.77) |   +9.48 | INDEX_MISS_LOWER_QK *
+    L20 h1 256 |  IN rk=    2 idx= +7.57( +4.99) qk= +7.83(q0) |  IN rk=   26 qk= +7.34(mx +13.85) |   +7.83 | IN_TOPK_TARGET_WIN *
+    L20 h2 256 |  IN rk=  116 idx=+10.18( +7.93) qk= +6.77(q0) |  IN rk=  150 qk= +5.80(mx +12.49) |   +6.77 | IN_TOPK_TARGET_WIN *
+    L20 h3 256 |  IN rk=    1 idx= +9.11( +6.77) qk= +8.54(q0) |  IN rk=   75 qk= +6.60(mx  +9.92) |   +8.54 | IN_TOPK_TARGET_WIN *
+    L21 h0 128 |  IN rk=    2 idx=+12.11( +8.61) qk= -1.78(q4) |  IN rk=    7 qk= -1.27(mx  +4.83) |   -1.27 | IN_TOPK_ATTN_LOSS *
+    L21 h1 128 |  IN rk=    1 idx= +9.43( +7.29) qk= +3.12(q6) |  IN rk=    5 qk= +1.02(mx  +1.02) |   +3.12 | IN_TOPK_TARGET_WIN *
+    L21 h2 128 |  IN rk=    4 idx= +7.42( +4.38) qk= +5.84(q0) |  IN rk=    9 qk= +3.68(mx  +4.02) |   +5.84 | IN_TOPK_TARGET_WIN *
+    L21 h3 128 |  IN rk=    5 idx=+15.82(+11.09) qk= +0.46(q3) |  IN rk=   16 qk= -4.23(mx  +5.57) |   +0.46 | IN_TOPK_TARGET_WIN *
+    L22 h0 128 |  IN rk=    1 idx=+13.95( +7.75) qk= +5.54(q0) |  IN rk=    6 qk= +4.11(mx +14.01) |   +5.54 | IN_TOPK_TARGET_WIN *
+    L22 h1 128 |  IN rk=    1 idx=+14.14( +8.74) qk=+10.90(q0) |  IN rk=   10 qk= +7.20(mx  +7.20) |  +10.90 | IN_TOPK_TARGET_WIN *
+    L22 h2 128 |  IN rk=   18 idx=+10.25( +9.27) qk= -4.97(q1) |  IN rk=   20 qk= -3.20(mx  +1.60) |   -3.20 | IN_TOPK_ATTN_LOSS *
+    L22 h3 128 |  IN rk=    1 idx=+15.60(+11.47) qk= +3.22(q5) |  IN rk=    4 qk= +5.55(mx  +7.56) |   +5.55 | IN_TOPK_ATTN_LOSS *
+    L23 h0 128 |  IN rk=    8 idx=+14.46(+12.20) qk= -2.65(q0) |  IN rk=    5 qk= -4.98(mx  -1.34) |   -2.65 | IN_TOPK_TARGET_WIN *
+    L23 h1 128 |  IN rk=    3 idx=+12.42( +7.69) qk= +2.36(q2) |  IN rk=   12 qk= +0.77(mx  +3.50) |   +2.36 | IN_TOPK_TARGET_WIN *
+    L23 h2 128 |  IN rk=    3 idx=+11.04( +7.70) qk= +7.35(q4) |  IN rk=   16 qk= +3.31(mx  +3.69) |   +7.35 | IN_TOPK_TARGET_WIN *
+    L24 h2 128 | OUT rk=  286 idx= +6.58( +7.21) qk= -3.98(q4) | OUT rk=  271 qk= -3.35(mx  -3.35) |   -2.12 | INDEX_MISS_LOWER_QK *
+    L24 h3 128 |  IN rk=    6 idx=+10.58( +8.35) qk= -1.12(q1) |  IN rk=    5 qk= -2.42(mx  +6.38) |   -0.62 | IN_TOPK_TARGET_WIN *
+    L25 h0 128 | OUT rk= 3462 idx= +2.41( +3.58) qk= -8.98(q4) | OUT rk= 3778 qk= -6.38(mx  -6.38) |   -4.63 | INDEX_MISS_LOWER_QK *
+    L25 h1 128 |  IN rk=    1 idx=+15.07(+11.36) qk= +6.95(q0) |  IN rk=    6 qk= +5.44(mx  +6.46) |   +6.95 | IN_TOPK_TARGET_WIN *
+    L25 h2 128 |  IN rk=    4 idx= +8.46( +7.29) qk=+13.44(q1) |  IN rk=   66 qk= +6.59(mx  +6.59) |  +14.70 | IN_TOPK_TARGET_WIN *
+    L25 h3 128 |  IN rk=    4 idx= +7.75( +5.01) qk= -2.80(q2) |  IN rk=    9 qk= -4.85(mx  +2.03) |   -2.80 | IN_TOPK_TARGET_WIN *
+    L26 h0 128 |  IN rk=    1 idx=+15.07(+11.22) qk= +4.06(q0) |  IN rk=   53 qk= +0.21(mx  +0.43) |   +4.06 | IN_TOPK_TARGET_WIN *
+    L26 h1 128 |  IN rk=   32 idx= +8.41( +7.88) qk= -3.59(q1) | OUT rk=  174 qk= -6.82(mx  +0.61) |   -3.59 | IN_TOPK_TARGET_WIN *
+    L26 h2 128 |  IN rk=    5 idx=+12.10( +9.29) qk= +2.76(q1) |  IN rk=   10 qk= +0.33(mx  +2.35) |   +2.76 | IN_TOPK_TARGET_WIN *
+    L26 h3 128 |  IN rk=    2 idx=+11.41( +7.44) qk= +3.42(q2) |  IN rk=    6 qk= +4.08(mx  +7.54) |   +4.08 | IN_TOPK_ATTN_LOSS *
+    L27 h0 128 |  IN rk=   23 idx=+10.21( +9.47) qk= +3.41(q0) |  IN rk=   13 qk= +2.65(mx  +4.89) |   +3.41 | IN_TOPK_TARGET_WIN *
+    L27 h2 128 |  IN rk=    2 idx=+11.51( +9.56) qk= +4.74(q0) |  IN rk=   27 qk= +0.79(mx  +3.40) |   +4.74 | IN_TOPK_TARGET_WIN *
+    L27 h3 128 |  IN rk=   20 idx= +9.03( +8.19) qk= +4.77(q3) |  IN rk=   73 qk= +4.08(mx  +4.62) |   +5.71 | IN_TOPK_TARGET_WIN *
+  [RESUMEN #14] global: tgt IN 76/112 (rk med=51, mín=1), dst IN 72/112 (rk med=121, mín=1)
+  [RESUMEN #14] capas 12–24: tgt IN 44/52 (rk med=18, mín=1), dst IN 43/52 (rk med=75, mín=2)
+  [RESUMEN #14] cabezas activas (*, ΔtopK ≥ -2): INDEX_MISS_WOULD_WIN=5 · INDEX_MISS_LOWER_QK=17 · IN_TOPK_ATTN_LOSS=24 · IN_TOPK_TARGET_WIN=47
+aciertos 1/4 · 36.0 tok/s en preguntas y respuestas · aciertos 80.1 % · fallos a CPU 135/capa · promovidos 135/capa · CPU 79 µs/capa (pedido+LRU 21, atención 52)

@@ -16,7 +16,9 @@ use std::path::Path;
 
 mod decode;
 mod prefill;
+mod probe;
 pub use prefill::{PrefillMode, PrefillStats};
+pub use probe::{HeadProbe, LayerProbe, ProbeTarget, StepProbe, TargetEval};
 
 /// Fichero de pesos int4 de `py/quantize_q4.py`.
 pub const Q4_FILE: &str = "raycull_q4g128.safetensors";
