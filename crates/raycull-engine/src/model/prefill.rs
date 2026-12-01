@@ -190,11 +190,16 @@ impl Qwen2 {
             return Err("prefill: prompt vacío".into());
         }
         if mode == PrefillMode::Fp32 {
+            if self.index.as_ref().and_then(|ix| ix.sectors.as_ref()).and_then(|s| s.ticket.as_ref()).is_some() {
+                return Err("modo híbrido --ticket-index requiere --prefill=dense o sparse (no fp32)".into());
+            }
             self.ensure_deq(gpu)?;
             let deq_bytes = self.deq.as_ref().map(|b| b.bytes).unwrap_or(0);
             let res = self.prefill(ids);
             self.release_prefill_bufs();
             let next = res?;
+            self.build_sectors_from_codes(ids.len())?;
+            self.stream.sync()?;
             return Ok((next, PrefillStats { tokens: ids.len(), seconds: t0.elapsed().as_secs_f64(), far_kept: 1.0, buf_bytes: deq_bytes }));
         }
         if ids.len() > self.nmax {
@@ -212,6 +217,9 @@ impl Qwen2 {
             self.ensure_deq(gpu)?;
             self.ensure_prefill_bufs(gpu, sparse, pkeep)?;
             self.graph = None;
+            if let Some(sec) = self.index.as_ref().and_then(|ix| ix.sectors.as_ref()) {
+                memset_async(sec.sec_sc.ptr, 0, sec.sec_sc.bytes, &self.stream)?;
+            }
             let buf_bytes = self.pf.as_ref().unwrap().bytes() + self.deq.as_ref().map(|b| b.bytes).unwrap_or(0);
             let mut next = 0;
             let mut kept = (0f64, 0usize);
@@ -226,6 +234,7 @@ impl Qwen2 {
                     eprintln!("  prefill {done}/{n} tokens · {:.0} s · {:.0} tok/s", t0.elapsed().as_secs_f64(), done as f64 / t0.elapsed().as_secs_f64());
                 }
             }
+            self.build_sectors_from_codes(n)?;
             let far_kept = if kept.1 > 0 { kept.0 / kept.1 as f64 } else { 1.0 };
             Ok((next, far_kept, buf_bytes))
         })();
@@ -394,6 +403,49 @@ impl Qwen2 {
                             kargs![ix.kpre.ptr, carry, c_i, gi, start_i, ix.wp("phi_w1", u, dm.dphi() * 256), ix.wp("phi_b1", u, 256),
                                    ix.wp("phi_w2", u, 256 * ix.di), ix.wp("phi_b2", u, ix.di), ix.wp("k_mu", u, dm.dphi()), ix.wp("k_sd", u, dm.dphi()),
                                    codes, scales, null])?;
+                    }
+                }
+                // Modo híbrido (--ticket-index): calcula códigos del índice auxiliar en el búfer del trozo
+                // y los fusiona directamente en los tickets bbox sin reservar tabla por token [Nmax].
+                if let Some(sec) = &ix.sectors {
+                    if let Some(tk) = &sec.ticket {
+                        let zero_start = 0i32;
+                        for g in 0..nkv {
+                            let u = li * nkv + g;
+                            let (gi, codes, scales) = (
+                                g as i32,
+                                tk.chunk_codes.at(g * self.cmax * tk.cb),
+                                tk.chunk_scales.at(g * self.cmax * 2),
+                            );
+                            unsafe {
+                                launch(&tk.f_codes, (c.div_ceil(16) as u32, 1, 1), (256, 1, 1), 0, s,
+                                    kargs![ix.kpre.ptr, carry, c_i, gi, zero_start, tk.wp("phi_w1", u, dm.dphi() * 256), tk.wp("phi_b1", u, 256),
+                                           tk.wp("phi_w2", u, 256 * tk.di), tk.wp("phi_b2", u, tk.di), tk.wp("k_mu", u, dm.dphi()), tk.wp("k_sd", u, dm.dphi()),
+                                           codes, scales, null])?;
+                            }
+                        }
+                        if start + c > e.sink {
+                            let p0 = start.max(e.sink);
+                            let n_toks = start + c - p0;
+                            let off = p0 - start;
+                            let tok_base = p0 - e.sink;
+                            let sec0 = tok_base / sec.sec_size;
+                            let sec1 = (tok_base + n_toks - 1) / sec.sec_size;
+                            let nsec_ch = (sec1 - sec0 + 1).min(sec.nsecmax.saturating_sub(sec0));
+                            if nsec_ch > 0 {
+                                let sec_off = (li * nkv) * sec.nsecmax;
+                                let (ld_ch, tb_i, nt_i, s0_i, ss_i, nsm_i, merge_i) = (
+                                    self.cmax as i64, tok_base as i32, n_toks as i32,
+                                    sec0 as i32, sec.sec_size as i32, sec.nsecmax as i32, 1i32,
+                                );
+                                unsafe {
+                                    launch(&sec.f_build_sec, (nsec_ch as u32, nkv as u32, 1), (256, 1, 1), 0, s,
+                                        kargs![tk.chunk_codes.at(off * tk.cb), tk.chunk_scales.at(off * 2), ld_ch,
+                                               tb_i, nt_i, s0_i, ss_i, nsm_i,
+                                               sec.sec_lo.at(sec_off * sec.di), sec.sec_hi.at(sec_off * sec.di), sec.sec_sc.at(sec_off * 4), merge_i])?;
+                                }
+                            }
+                        }
                     }
                 }
                 dtod_async(carry, ix.kpre.at((c - 1) * nkv * d * 4), nkv * d * 4, s)?;

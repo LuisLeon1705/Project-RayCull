@@ -19,14 +19,15 @@ Ver diseño y mediciones detalladas en [`crates/raycull-engine/DESIGN.md`](crate
 crates/
   raycull-cuda/      build.rs (nvcc → cubin sm_86), kernels/*.cu y envoltura driver + cuBLAS + CUDA Graphs
     kernels/model.cu         forward Qwen2, int4 g128, prefill TC, decode split-K, tesela v4, DCA y buzón
-    kernels/tokidx.cu        índice por token del motor (d=16/32, dp4a, top-K exacto por cubetas/radix)
+    kernels/tokidx.cu        índice por token del motor (d=16/32, dp4a, top-K exacto, sectores bbox en 2 etapas)
     kernels/tokidx_bench.cu  kernels exclusivos del benchmark B6 (compilados una sola vez)
     kernels/attn.cu, ping.cu, misc.cu  kernels de micro-benchmarks Fase 0 (B2, B3, B5)
   raycull-engine/    motor de inferencia y CLI `raycull`
     src/model.rs, model/prefill.rs, model/decode.rs  forward, prefill TC con liberación de scratch, CUDA Graph
-    src/tier.rs, kv.rs, pool.rs                      nivel en RAM (tesela v4 AVX2), caché CLOCK y pool fijado
+    src/model/probe.rs, model/sector_sim.rs          sonda diagnóstica por capa/cabeza y simulador de sectores
+    src/tier.rs, kv.rs, pool.rs                      nivel en RAM (tesela v4/K8 AVX2), caché CLOCK y pool fijado
     src/config.rs, plan.rs, weights.rs               configuración, presupuestos por capa y planificador VRAM/RAM
-    tests/gpu_kernels.rs                             tests de integración GPU (tesela v4, LSE, DCA, tokidx d=16/32)
+    tests/gpu_kernels.rs                             tests de integración GPU (v4, LSE, DCA, tokidx, K8, sectores bbox)
   raycull-bench/     micro-benchmarks de hardware (b1..b6 + summary)
 py/                  cuantización int4 (`quantize_q4.py`), destilación del índice (`bigindex.py`), referencias y sondas
 scripts/             baterías de evaluación (`bateria_multiaguja.ps1`, KL, diagnóstico)
@@ -71,12 +72,21 @@ target\release\raycull.exe longctx --model=models/qwen25-7b-1m-q4 ^
   --file=py/data/long/niah_1048576_11.json --prefill=sparse --hot=8192 --cmax=1024 ^
   --top-blocks=128 --ptop-blocks=128
 
-# Multi-aguja con una sola ingesta y rebobinado por pregunta
+# Multi-aguja a 1M con índice jerárquico híbrido (tickets bbox d=32 → bloques d=16) y K8 selectivo
 target\release\raycull.exe multineedle --model=models/qwen25-7b-1m-q4 ^
-  --index=models/raycull_tokidx_qwen25_7b_1m_d32.safetensors ^
-  --file=py/data/long/multi_524288_16_31.json --prefill=sparse --hot=8192 ^
-  --top-blocks=128 --ptop-blocks=128
+  --index=models/raycull_tokidx_qwen25_7b_1m_d16.safetensors ^
+  --ticket-index=models/raycull_tokidx_qwen25_7b_1m_d32.safetensors ^
+  --sector-size=64 --sector-topk=512 ^
+  --file=py/data/long/multi_1048576_16_31.json --prefill=sparse --hot=8192 ^
+  --top-blocks=128 --layer-blocks=12-20:256 --ptop-blocks=128 --layer-pblocks=14-22:512 ^
+  --k8-layers=14-22
 
 # Micro-benchmarks de hardware (Fase 0)
 cargo run --release -p raycull-bench -- all --quick --arena-gb=2
 ```
+
+### Flags del índice jerárquico por sectores (`--sector-size`)
+
+- `--sector-size=S`: activa la búsqueda en 2 etapas con tickets `bbox [lo, hi]` int8 (múltiplo de 16 y `>= 64`, recomendado `64`; omitido = búsqueda plana original sin overhead).
+- `--sector-topk=M`: número de sectores ganadores en la Etapa 1 (por defecto `512`, `32×` menos bloques en Etapa 2 con `S=64` a 1M).
+- `--ticket-index=PATH`: modo híbrido en streaming; construye y consulta los tickets `bbox` con un índice auxiliar (p. ej. `d=32`) sin reservar su tabla `[Nmax]` en VRAM, mientras la Etapa 2 refina sobre el índice primario (`--index`, p. ej. `d=16`). Ver [`results/hito_sectores_tickets.md`](results/hito_sectores_tickets.md).

@@ -1,0 +1,124 @@
+﻿== sector-sim 524288 · d=32 · --hot=8192 · --layer-blocks=12-20:256 · 2026-12-01T16:51:44
+  prefill 65536/524288 tokens · 39 s · 1696 tok/s
+  prefill 131072/524288 tokens · 80 s · 1629 tok/s
+  prefill 196608/524288 tokens · 123 s · 1603 tok/s
+  prefill 262144/524288 tokens · 166 s · 1579 tok/s
+  prefill 327680/524288 tokens · 212 s · 1547 tok/s
+  prefill 393216/524288 tokens · 258 s · 1522 tok/s
+  prefill 458752/524288 tokens · 307 s · 1497 tok/s
+  prefill 524288/524288 tokens · 357 s · 1468 tok/s
+524288 tokens · 16 agujas · DCA sí · YaRN ×1 · ingesta 357.0 s (1468 tok/s) · VRAM decode 5.99 GiB (pico ingesta 6.43, libre 0.96/8.00) · RAM 6.68 GiB pinned (arena 6.24 + kst 0.44) + embed 1.02 GiB
+  [sector-sim] banco de tickets (256/512/1024) construido en 14.52 s
+  profundidad   5.0 % · esperado 4221814 · cifras 4221814      · RECUPERADA
+  profundidad  11.0 % · esperado 4175399 · cifras 4175399      · RECUPERADA
+  profundidad  17.0 % · esperado 6977914 · cifras 6977914      · RECUPERADA
+  profundidad  23.0 % · esperado 8452319 · cifras 6417218      · fallo
+  profundidad  29.0 % · esperado 9795465 · cifras 9795465      · RECUPERADA
+  profundidad  35.0 % · esperado 6128320 · cifras 6128320      · RECUPERADA
+  profundidad  41.0 % · esperado 8194231 · cifras 6128320      · fallo
+  profundidad  47.0 % · esperado 3431877 · cifras 3431877      · RECUPERADA
+  profundidad  53.0 % · esperado 9054004 · cifras 9367285      · fallo
+  profundidad  59.0 % · esperado 9367285 · cifras 9182923      · fallo
+  profundidad  65.0 % · esperado 9176459 · cifras 9182923      · fallo
+  profundidad  71.0 % · esperado 9182923 · cifras 6417218      · fallo
+  profundidad  77.0 % · esperado 6417218 · cifras 6417218      · RECUPERADA
+  profundidad  83.0 % · esperado 4231894 · cifras 4231894      · RECUPERADA
+  profundidad  89.0 % · esperado 5098169 · cifras 5098169      · RECUPERADA
+  profundidad  95.0 % · esperado 6484297 · cifras 6484297      · RECUPERADA
+aciertos 10/16 · 43.8 tok/s en preguntas y respuestas · aciertos 80.3 % · fallos a CPU 133/capa · promovidos 133/capa · CPU 72 µs/capa (pedido+LRU 14, atención 52)
+
+==================== SIMULACIÓN DE ÍNDICE POR SECTORES (d=32) ====================
+bloques lejanos nb=32700 (523200 tokens) · 16 agujas evaluadas · fallos en plano: 6
+
+--- sector_size = 256 tokens (16 bloques/sector, 2044 sectores totales) ---
+agregador      TopM reducc |    L12-24 cond|flat    L16-19 | 4duras12-24 4duras16-19 | podaDist16-19  podaGanador
+centroid          8 255.5x |      0.1%      0.2%      0.4% |       0.0%       0.0% |       99.3%         0.0%
+centroid         16 127.7x |      1.2%      1.2%      2.7% |       1.0%       3.1% |       98.0%         1.0%
+centroid         32  63.9x |      3.7%      4.1%      5.9% |       2.9%       7.8% |       94.5%         2.1%
+centroid         64  31.9x |     11.9%     12.8%     17.2% |      13.5%      23.4% |       86.7%         6.2%
+centroid_n        8 255.5x |      1.7%      1.8%      3.5% |       1.4%       3.1% |       97.6%         1.0%
+centroid_n       16 127.7x |      4.3%      4.4%      6.2% |       5.3%       6.2% |       94.9%         3.1%
+centroid_n       32  63.9x |      9.5%     10.4%     13.7% |      14.4%      21.9% |       89.9%         4.2%
+centroid_n       64  31.9x |     17.3%     18.6%     23.0% |      23.6%      32.8% |       81.3%         9.4%
+maxpool           8 255.5x |     10.7%     13.0%      9.0% |      12.5%      10.9% |       92.9%         3.1%
+maxpool          16 127.7x |     16.5%     19.8%     14.8% |      18.8%      15.6% |       87.0%         4.2%
+maxpool          32  63.9x |     23.7%     27.9%     19.5% |      26.4%      18.8% |       81.9%         3.1%
+maxpool          64  31.9x |     30.8%     35.4%     24.6% |      33.7%      23.4% |       77.5%         7.3%
+signed_max        8 255.5x |     10.5%     13.1%     11.3% |      15.4%      18.8% |       91.5%         7.3%
+signed_max       16 127.7x |     16.9%     21.0%     18.0% |      21.6%      28.1% |       85.3%        11.5%
+signed_max       32  63.9x |     25.5%     31.6%     27.0% |      31.2%      42.2% |       77.3%        13.5%
+signed_max       64  31.9x |     36.9%     45.1%     37.9% |      39.4%      45.3% |       64.5%        12.5%
+bbox[min,max]     8 255.5x |     16.6%     21.0%     19.5% |      12.5%       9.4% |       83.3%        17.7%
+bbox[min,max]    16 127.7x |     25.7%     32.5%     30.5% |      26.4%      29.7% |       71.2%        17.7%
+bbox[min,max]    32  63.9x |     35.3%     44.4%     41.0% |      34.1%      37.5% |       60.5%        13.5%
+bbox[min,max]    64  31.9x |     44.6%     55.6%     48.4% |      41.8%      45.3% |       53.1%        11.5%
+ball(μ+‖z‖R)      8 255.5x |      1.4%      1.8%      0.0% |       2.4%       0.0% |      100.0%         0.0%
+ball(μ+‖z‖R)     16 127.7x |      2.3%      2.9%      0.0% |       4.3%       0.0% |      100.0%         0.0%
+ball(μ+‖z‖R)     32  63.9x |      4.2%      5.2%      0.0% |       5.8%       0.0% |      100.0%         0.0%
+ball(μ+‖z‖R)     64  31.9x |      8.9%     10.7%      0.8% |       8.7%       0.0% |       99.2%         2.1%
+oracle_max        8 255.5x |     32.2%     40.9%     28.5% |      32.7%      25.0% |       80.5%        17.7%
+oracle_max       16 127.7x |     44.5%     56.4%     41.0% |      43.3%      39.1% |       64.2%         3.1%
+oracle_max       32  63.9x |     49.8%     63.0%     48.8% |      51.0%      48.4% |       54.9%         4.2%
+oracle_max       64  31.9x |     55.6%     70.1%     58.6% |      56.7%      59.4% |       46.6%         2.1%
+
+--- sector_size = 512 tokens (32 bloques/sector, 1022 sectores totales) ---
+agregador      TopM reducc |    L12-24 cond|flat    L16-19 | 4duras12-24 4duras16-19 | podaDist16-19  podaGanador
+centroid          8 127.7x |      1.3%      1.5%      2.3% |       0.0%       0.0% |       98.6%         0.0%
+centroid         16  63.9x |      1.8%      2.1%      3.5% |       0.0%       0.0% |       96.6%         0.0%
+centroid         32  31.9x |      4.6%      4.7%      7.8% |       1.0%       1.6% |       93.1%         1.0%
+centroid         64  16.0x |     11.7%     12.8%     18.0% |       9.1%      17.2% |       84.2%         6.2%
+centroid_n        8 127.7x |      1.6%      1.7%      2.3% |       0.5%       0.0% |       98.4%         0.0%
+centroid_n       16  63.9x |      2.5%      2.7%      4.3% |       1.0%       1.6% |       96.2%         0.0%
+centroid_n       32  31.9x |      5.4%      5.5%      8.2% |       3.8%       7.8% |       92.3%         1.0%
+centroid_n       64  16.0x |     12.7%     13.4%     19.5% |      12.5%      18.8% |       82.7%         7.3%
+maxpool           8 127.7x |     12.0%     14.6%      9.8% |      17.3%      10.9% |       90.4%         5.2%
+maxpool          16  63.9x |     19.5%     23.5%     19.1% |      23.1%      23.4% |       82.6%         4.2%
+maxpool          32  31.9x |     26.2%     30.5%     25.4% |      31.7%      31.2% |       76.6%         8.3%
+maxpool          64  16.0x |     36.3%     40.9%     31.2% |      44.2%      37.5% |       70.3%         8.3%
+signed_max        8 127.7x |     11.4%     14.2%     14.1% |      15.9%      20.3% |       88.3%        13.5%
+signed_max       16  63.9x |     19.1%     23.5%     20.7% |      23.1%      28.1% |       82.0%        16.7%
+signed_max       32  31.9x |     27.4%     33.2%     26.6% |      32.7%      35.9% |       73.7%        13.5%
+signed_max       64  16.0x |     41.1%     47.6%     41.8% |      47.6%      50.0% |       62.0%        14.6%
+bbox[min,max]     8 127.7x |     14.8%     18.3%     17.2% |      15.9%      15.6% |       82.4%         8.3%
+bbox[min,max]    16  63.9x |     25.2%     31.4%     32.0% |      24.0%      28.1% |       71.5%        18.8%
+bbox[min,max]    32  31.9x |     36.3%     44.5%     43.8% |      37.0%      42.2% |       57.4%        15.6%
+bbox[min,max]    64  16.0x |     48.6%     58.2%     52.7% |      51.0%      56.2% |       48.1%        12.5%
+ball(μ+‖z‖R)      8 127.7x |      1.7%      1.7%      0.8% |       3.8%       1.6% |       99.2%         0.0%
+ball(μ+‖z‖R)     16  63.9x |      3.5%      3.5%      2.3% |       6.7%       3.1% |       98.2%         0.0%
+ball(μ+‖z‖R)     32  31.9x |      8.2%      8.8%      5.1% |      14.4%      10.9% |       94.9%         0.0%
+ball(μ+‖z‖R)     64  16.0x |     14.7%     15.9%     10.5% |      23.1%      20.3% |       88.8%         1.0%
+oracle_max        8 127.7x |     33.1%     41.3%     29.7% |      35.6%      28.1% |       78.9%        17.7%
+oracle_max       16  63.9x |     45.9%     57.6%     42.6% |      47.6%      43.8% |       61.5%         3.1%
+oracle_max       32  31.9x |     52.0%     64.9%     52.3% |      57.2%      56.2% |       51.2%         3.1%
+oracle_max       64  16.0x |     58.9%     72.4%     62.1% |      65.4%      68.8% |       42.5%         2.1%
+
+--- sector_size = 1024 tokens (64 bloques/sector, 511 sectores totales) ---
+agregador      TopM reducc |    L12-24 cond|flat    L16-19 | 4duras12-24 4duras16-19 | podaDist16-19  podaGanador
+centroid          8  63.9x |      2.0%      2.3%      2.3% |       1.0%       1.6% |       97.6%         2.1%
+centroid         16  31.9x |      6.9%      7.5%      8.2% |       5.3%       6.2% |       94.3%         5.2%
+centroid         32  16.0x |     13.9%     14.5%     16.4% |      15.9%      18.8% |       86.6%        13.5%
+centroid         64   8.0x |     22.1%     21.3%     22.7% |      22.1%      25.0% |       77.5%        20.8%
+centroid_n        8  63.9x |      2.3%      2.4%      2.0% |       1.4%       3.1% |       98.6%         3.1%
+centroid_n       16  31.9x |      6.5%      7.0%      7.4% |       5.3%       7.8% |       95.4%         4.2%
+centroid_n       32  16.0x |     12.7%     13.3%     13.7% |      14.4%      17.2% |       87.3%        10.4%
+centroid_n       64   8.0x |     20.9%     20.7%     21.9% |      21.6%      23.4% |       78.2%        21.9%
+maxpool           8  63.9x |     11.2%     13.6%      9.4% |      15.9%      15.6% |       90.6%         6.2%
+maxpool          16  31.9x |     19.0%     22.4%     17.6% |      22.1%      21.9% |       83.9%        10.4%
+maxpool          32  16.0x |     27.0%     30.3%     22.7% |      30.8%      25.0% |       77.5%        11.5%
+maxpool          64   8.0x |     37.6%     42.2%     31.2% |      42.8%      32.8% |       69.1%        13.5%
+signed_max        8  63.9x |     11.1%     12.8%      9.0% |      12.5%      14.1% |       92.1%         4.2%
+signed_max       16  31.9x |     17.4%     19.8%     16.0% |      19.7%      17.2% |       85.6%        10.4%
+signed_max       32  16.0x |     26.4%     30.0%     26.6% |      33.2%      35.9% |       75.2%        14.6%
+signed_max       64   8.0x |     40.3%     44.7%     38.7% |      47.1%      48.4% |       59.9%        14.6%
+bbox[min,max]     8  63.9x |     14.4%     17.4%     18.0% |      13.9%      14.1% |       84.6%        10.4%
+bbox[min,max]    16  31.9x |     22.7%     27.1%     26.2% |      20.7%      20.3% |       74.1%        18.8%
+bbox[min,max]    32  16.0x |     33.9%     40.4%     40.6% |      35.6%      42.2% |       60.7%        20.8%
+bbox[min,max]    64   8.0x |     46.3%     54.6%     51.6% |      49.5%      53.1% |       49.5%        16.7%
+ball(μ+‖z‖R)      8  63.9x |      2.0%      2.1%      0.8% |       3.8%       1.6% |       99.3%         0.0%
+ball(μ+‖z‖R)     16  31.9x |      3.8%      4.1%      1.6% |       7.2%       3.1% |       98.3%         0.0%
+ball(μ+‖z‖R)     32  16.0x |      9.6%     10.7%      5.5% |      16.8%      12.5% |       93.8%         2.1%
+ball(μ+‖z‖R)     64   8.0x |     17.7%     19.2%     13.3% |      23.6%      20.3% |       87.3%         7.3%
+oracle_max        8  63.9x |     33.1%     41.3%     29.7% |      35.6%      28.1% |       78.9%        17.7%
+oracle_max       16  31.9x |     46.0%     57.8%     42.6% |      48.1%      43.8% |       61.5%         3.1%
+oracle_max       32  16.0x |     52.0%     64.9%     52.3% |      57.2%      56.2% |       51.2%         3.1%
+oracle_max       64   8.0x |     59.1%     72.6%     62.5% |      65.9%      70.3% |       42.3%         2.1%

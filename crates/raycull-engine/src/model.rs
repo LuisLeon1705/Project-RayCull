@@ -17,8 +17,10 @@ use std::path::Path;
 mod decode;
 mod prefill;
 mod probe;
+mod sector_sim;
 pub use prefill::{PrefillMode, PrefillStats};
 pub use probe::{HeadProbe, LayerProbe, ProbeTarget, StepProbe, TargetEval};
+pub use sector_sim::{NeedleCapture, SectorBank, StepTokidx};
 
 /// Fichero de pesos int4 de `py/quantize_q4.py`.
 pub const Q4_FILE: &str = "raycull_q4g128.safetensors";
@@ -170,6 +172,82 @@ struct Kern {
 /// Elementos máximos del búfer de descuantización del prefill (bf16): 136 Mi = 272 MB (gate+up del 7B de una vez).
 const DEQ_MAX: usize = 136 << 20;
 
+/// Índice auxiliar (p. ej. d=32) usado solo para construir y consultar los tickets bbox por sector en modo híbrido
+/// (sin tabla por token `[Nmax]` en VRAM: solo pesos MLP y un búfer de trozo de `cmax` tokens).
+pub struct TicketIndexGpu {
+    pub di: usize,
+    pub cb: usize,
+    w: std::collections::HashMap<String, DevBuf>,
+    chunk_codes: DevBuf,  // [NKV][cmax][cb] (streaming durante el prefill)
+    chunk_scales: DevBuf, // [NKV][cmax] f16
+    hid: DevBuf,          // [NKV][256] f32
+    z: DevBuf,            // [NKV][di] f32 (salida φ en f32 o consulta ψ)
+    f_codes: Func,
+    f_mlp1: Func,
+    f_mlp2: Func,
+}
+
+impl TicketIndexGpu {
+    fn wp(&self, name: &str, u: usize, per_unit: usize) -> u64 {
+        self.w[name].at(u * per_unit * 4)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.w.values().map(|b| b.bytes).sum::<usize>()
+            + self.chunk_codes.bytes
+            + self.chunk_scales.bytes
+            + self.hid.bytes
+            + self.z.bytes
+    }
+}
+
+/// Índice jerárquico por sectores ("Tickets / Carpetas") con caja delimitadora bbox `[lo, hi]` en int8.
+pub struct SectorIndexGpu {
+    pub sec_size: usize,
+    pub blks_per_sec: usize,
+    pub sec_topk: usize,
+    pub nsecmax: usize,
+    pub mmax: usize,
+    pub ncand_max: usize,
+    /// Dimensión de los tickets (`ix.di` en modo puro, o `ticket.di` en modo híbrido).
+    pub di: usize,
+    pub ticket: Option<TicketIndexGpu>,
+    // Tickets compactos en VRAM: [Lidx][NKV][nsecmax][di] int8 y [Lidx][NKV][nsecmax] f32
+    pub(super) sec_lo: DevBuf,
+    pub(super) sec_hi: DevBuf,
+    pub(super) sec_sc: DevBuf,
+    // Temporales de decode (rejilla fija para CUDA Graph)
+    pub(super) sec_scores: DevBuf, // [NKV][nsecmax] f32
+    pub(super) sec_sel: DevBuf,    // [NKV][mmax] i32
+    pub(super) sec_thr: DevBuf,    // [NKV] u32
+    pub(super) bs_cand: DevBuf,    // [NKV][ncand_max] f32
+    pub(super) cand_blk: DevBuf,   // [NKV][ncand_max] i32
+    // Kernels Etapa 1 (del módulo de tickets: `di = sec.di`)
+    pub(super) f_build_sec: Func,
+    pub(super) f_upd_sec: Func,
+    pub(super) f_sec_score: Func,
+    pub(super) f_sec_topk: Func,
+    // Kernels Etapa 2 (del módulo primario: `di = ix.di`)
+    pub(super) f_blk_sec: Func,
+    pub(super) f_top_sec: Func,
+}
+
+impl SectorIndexGpu {
+    pub fn ticket_bytes(&self) -> usize {
+        self.sec_lo.bytes + self.sec_hi.bytes + self.sec_sc.bytes
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.ticket_bytes()
+            + self.sec_scores.bytes
+            + self.sec_sel.bytes
+            + self.sec_thr.bytes
+            + self.bs_cand.bytes
+            + self.cand_blk.bytes
+            + self.ticket.as_ref().map(|t| t.bytes()).unwrap_or(0)
+    }
+}
+
 pub struct TokIndexGpu {
     pub layers: Vec<usize>,
     /// Geometría con la que se entrenó (head_dim, cabezas KV, G).
@@ -179,6 +257,7 @@ pub struct TokIndexGpu {
     /// Dimensión del índice (16 o 32) y bytes por código int4 (di/2).
     pub di: usize,
     pub cb: usize,
+    pub cmax: usize,
     w: std::collections::HashMap<String, DevBuf>,
     codes: DevBuf,  // [Lidx][NKV][Nmax][cb B]
     scales: DevBuf, // [Lidx][NKV][Nmax] f16
@@ -201,6 +280,8 @@ pub struct TokIndexGpu {
     f_qbatch: Func,
     f_tscore: Func,
     f_toprows: Func,
+    /// Índice jerárquico por sectores opcional (None = búsqueda plana original).
+    pub sectors: Option<SectorIndexGpu>,
 }
 
 impl TokIndexGpu {
@@ -272,15 +353,148 @@ impl TokIndexGpu {
             f_qbatch: m.func("tok_query_batch")?,
             f_tscore: m.func("tok_scores_tiles")?,
             f_toprows: m.func("bucket_topk_rows")?,
+            sectors: None,
             layers,
             d,
             nkv,
             g,
             di,
             cb: di / 2,
+            cmax,
             w,
         })
     }
+
+    /// Activa el índice jerárquico por sectores (`bbox [lo, hi]` int8) en 2 etapas.
+    /// Si `ticket_path` es `Some`, los tickets de la Etapa 1 se construyen en streaming durante el prefill
+    /// usando ese índice auxiliar (p. ej. `d=32`) sin reservar tabla por token `[Nmax]`, mientras la Etapa 2
+    /// usa los códigos del índice primario (p. ej. `d=16`).
+    pub fn enable_sectors(
+        &mut self,
+        gpu: &Gpu,
+        nmax: usize,
+        sink: usize,
+        sec_size: usize,
+        sec_topk: usize,
+        ticket_path: Option<&Path>,
+    ) -> Result<()> {
+        if sec_size < 64 || sec_size % 16 != 0 {
+            return Err(format!("--sector-size={sec_size} debe ser múltiplo de 16 y >= 64").into());
+        }
+        if sec_topk == 0 {
+            return Err("--sector-topk debe ser >= 1".into());
+        }
+        let blks_per_sec = sec_size / 16;
+        let nbmax = nmax.saturating_sub(sink) / 16;
+        let nsecmax = nbmax.div_ceil(blks_per_sec).max(1);
+        if sec_topk < nsecmax && (sec_topk - 1) * blks_per_sec + 1 < self.kmax {
+            let min_m = self.kmax.saturating_sub(1).div_ceil(blks_per_sec) + 1;
+            return Err(format!(
+                "--sector-topk={sec_topk} con --sector-size={sec_size} ({blks_per_sec} blks/sec) no garantiza kmax={} bloques válidos en el sector parcial final (mínimo --sector-topk={min_m})",
+                self.kmax
+            )
+            .into());
+        }
+        let mmax = sec_topk.min(nsecmax).max(1);
+        let ncand_max = mmax * blks_per_sec;
+        let nu = self.layers.len() * self.nkv;
+        let nq = self.g * self.nkv;
+
+        let ix_mod = gpu.module(tokidx_cubin(self.d, nq, self.nkv, self.di)?)?;
+        let f_blk_sec = ix_mod.func("tok_scores_i4_sectors")?;
+        let f_top_sec = ix_mod.func("radix_topk_sectors")?;
+
+        let (sec_di, ticket, tk_mod) = if let Some(path) = ticket_path {
+            let f = std::fs::File::open(path)?;
+            let mmap = unsafe { memmap2::Mmap::map(&f)? };
+            let (_, meta) = SafeTensors::read_metadata(&mmap)?;
+            let md = meta.metadata().clone().unwrap_or_default();
+            if md.get("format").map(|s| s.as_str()) != Some("raycull-tokidx-v1") {
+                return Err("ticket-index: formato desconocido (se espera raycull-tokidx-v1)".into());
+            }
+            let tk_layers: Vec<usize> = serde_json::from_str(md.get("layers").ok_or("ticket-index sin 'layers'")?)?;
+            if tk_layers != self.layers {
+                return Err("ticket-index: la lista de capas difiere del índice primario".into());
+            }
+            let st = SafeTensors::deserialize(&mmap)?;
+            let shape = |n: &str| -> Result<Vec<usize>> { Ok(st.tensor(n).map_err(|e| format!("{n}: {e}"))?.shape().to_vec()) };
+            let (pw, qw) = (shape("phi_w1")?, shape("psi_w1")?);
+            let (units, d) = (pw[0], pw[1] / 2);
+            let g = qw[1] / d;
+            let tk_di = shape("phi_w2")?[2];
+            let nkv = units / tk_layers.len();
+            if (d, nkv, g) != (self.d, self.nkv, self.g) {
+                return Err(format!("ticket-index: geometría {:?} != primaria {:?}", (d, nkv, g), (self.d, self.nkv, self.g)).into());
+            }
+            let mut w = std::collections::HashMap::new();
+            for n in ["phi_w1", "phi_b1", "phi_w2", "phi_b2", "psi_w1", "psi_b1", "psi_w2", "psi_b2", "k_mu", "k_sd", "q_mu", "q_sd"] {
+                w.insert(n.to_string(), upload(gpu, bytes(&st, n)?)?);
+            }
+            let m = gpu.module(tokidx_cubin(d, nq, nkv, tk_di)?)?;
+            let tk = TicketIndexGpu {
+                di: tk_di,
+                cb: tk_di / 2,
+                w,
+                chunk_codes: gpu.alloc(nkv * self.cmax.max(1) * (tk_di / 2))?,
+                chunk_scales: gpu.alloc(nkv * self.cmax.max(1) * 2)?,
+                hid: gpu.alloc(nkv * 256 * 4)?,
+                z: gpu.alloc(nkv * tk_di * 4)?,
+                f_codes: m.func("tok_codes_i4")?,
+                f_mlp1: m.func("tok_mlp1")?,
+                f_mlp2: m.func("tok_mlp2")?,
+            };
+            (tk_di, Some(tk), m)
+        } else {
+            (self.di, None, ix_mod)
+        };
+
+        let sec_lo = gpu.alloc(nu * nsecmax * sec_di)?;
+        let sec_hi = gpu.alloc(nu * nsecmax * sec_di)?;
+        let sec_sc = gpu.alloc(nu * nsecmax * 4)?;
+        htod(sec_sc.ptr, &vec![0f32; nu * nsecmax])?;
+
+        self.sectors = Some(SectorIndexGpu {
+            sec_size,
+            blks_per_sec,
+            sec_topk,
+            nsecmax,
+            mmax,
+            ncand_max,
+            di: sec_di,
+            ticket,
+            sec_lo,
+            sec_hi,
+            sec_sc,
+            sec_scores: gpu.alloc(self.nkv * nsecmax * 4)?,
+            sec_sel: gpu.alloc(self.nkv * mmax * 4)?,
+            sec_thr: gpu.alloc(self.nkv * 4)?,
+            bs_cand: gpu.alloc(self.nkv * ncand_max * 4)?,
+            cand_blk: gpu.alloc(self.nkv * ncand_max * 4)?,
+            f_build_sec: tk_mod.func("tok_build_sectors_bbox")?,
+            f_upd_sec: tk_mod.func("tok_update_sector_bbox_dyn")?,
+            f_sec_score: tk_mod.func("tok_sector_scores_bbox")?,
+            f_sec_topk: tk_mod.func("radix_topk_sec")?,
+            f_blk_sec,
+            f_top_sec,
+        });
+        Ok(())
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        self.w.values().map(|b| b.bytes).sum::<usize>()
+            + self.codes.bytes
+            + self.scales.bytes
+            + self.carry.bytes
+            + self.kpre.bytes
+            + self.qpre.bytes
+            + self.z.bytes
+            + self.bs.bytes
+            + self.sel.bytes
+            + self.thr.bytes
+            + self.hid.bytes
+            + self.sectors.as_ref().map(|s| s.bytes()).unwrap_or(0)
+    }
+
     fn wp(&self, name: &str, u: usize, per_unit: usize) -> u64 {
         self.w[name].at(u * per_unit * 4)
     }
@@ -589,6 +803,48 @@ impl Qwen2 {
         Ok(())
     }
 
+    /// Activa el índice jerárquico por sectores (`bbox [lo, hi]` int8) sobre el índice cargado.
+    pub fn enable_sectors(&mut self, gpu: &Gpu, sec_size: usize, sec_topk: usize, ticket_path: Option<&Path>) -> Result<()> {
+        let ix = self.index.as_mut().ok_or("los sectores requieren un índice por token")?;
+        ix.enable_sectors(gpu, self.nmax, self.ecfg.sink, sec_size, sec_topk, ticket_path)?;
+        self.graph = None;
+        Ok(())
+    }
+
+    /// Construye en GPU los tickets bbox por sector a partir de los códigos ya escritos en `ix.codes` (modo puro).
+    pub(super) fn build_sectors_from_codes(&self, n_tokens: usize) -> Result<()> {
+        let Some(ix) = &self.index else { return Ok(()); };
+        let Some(sec) = &ix.sectors else { return Ok(()); };
+        if sec.ticket.is_some() {
+            return Ok(());
+        }
+        memset_async(sec.sec_sc.ptr, 0, sec.sec_sc.bytes, &self.stream)?;
+        let sink = self.ecfg.sink;
+        if n_tokens <= sink {
+            return Ok(());
+        }
+        let n_toks = n_tokens - sink;
+        let nsec = n_toks.div_ceil(sec.sec_size).min(sec.nsecmax);
+        let nu = ix.layers.len() * self.dims.nkv;
+        let codes0 = ix.codes.at(sink * ix.cb);
+        let scales0 = ix.scales.at(sink * 2);
+        let (ld, tok_base, n_toks_i, sec0, sec_sz_i, nsecmax_i, merge) =
+            (self.nmax as i64, 0i32, n_toks as i32, 0i32, sec.sec_size as i32, sec.nsecmax as i32, 0i32);
+        unsafe {
+            launch(
+                &sec.f_build_sec,
+                (nsec as u32, nu as u32, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                kargs![
+                    codes0, scales0, ld, tok_base, n_toks_i, sec0, sec_sz_i, nsecmax_i,
+                    sec.sec_lo.ptr, sec.sec_hi.ptr, sec.sec_sc.ptr, merge
+                ],
+            )
+        }
+    }
+
     /// Comprueba que el índice se entrenó para esta geometría.
     fn check_index(&self) -> Result<()> {
         if let Some(ix) = &self.index {
@@ -869,7 +1125,19 @@ impl Qwen2 {
                 let ns = (ix.scales.bytes / 2) as u64;
                 launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![ix.codes.ptr, nc, 3u32])?;
                 launch(&fh, (4096, 1, 1), (256, 1, 1), 0, s, kargs![ix.scales.ptr, ns, 0.005f32, 0.02f32, 4u32])?;
+                if let Some(sec) = &ix.sectors {
+                    if sec.ticket.is_some() {
+                        let nlo = sec.sec_lo.bytes as u64;
+                        launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![sec.sec_lo.ptr, nlo, 9u32])?;
+                        launch(&fi, (4096, 1, 1), (256, 1, 1), 0, s, kargs![sec.sec_hi.ptr, nlo, 10u32])?;
+                        let sc_host = vec![0.01f32; sec.sec_sc.bytes / 4];
+                        htod(sec.sec_sc.ptr, &sc_host)?;
+                    }
+                }
             }
+        }
+        if self.index.as_ref().and_then(|ix| ix.sectors.as_ref()).is_some() {
+            self.build_sectors_from_codes(self.nmax)?;
         }
         s.sync()?;
         if let Some(t) = &mut self.tier {

@@ -14,6 +14,132 @@ use std::ptr::{read_volatile, write_volatile};
 use std::time::{Duration, Instant};
 
 impl Qwen2 {
+    /// Actualiza el código del token actual y, si `pruned`, selecciona los Top-K bloques lejanos
+    /// de la capa `li` del índice (ruta plana original o jerárquica de 2 etapas si `ix.sectors` está activo).
+    /// Con `also_full_bs = true` (solo diagnóstico `--probe`) además rellena `ix.bs` completo.
+    pub(super) fn enqueue_index_layer(&self, li: usize, pruned: bool, kl_i: i32, also_full_bs: bool) -> Result<()> {
+        let Some(ix) = &self.index else { return Ok(()); };
+        let s = &self.stream;
+        let e = &self.ecfg;
+        let dm = self.dims;
+        let (nkv, d) = (dm.nkv, dm.d);
+        let dynp = self.dynb.ptr;
+        let null = 0u64;
+        let kmax_i = ix.kmax as i32;
+        let carry = ix.carry.at(li * nkv * d * 4);
+        let u0 = li * nkv;
+        let (dphi, dpsi) = (dm.dphi(), dm.dpsi());
+        let (nd, nphi, npsi, zero_l) = (d as i32, dphi as i32, dpsi as i32, 0i64);
+        let (gd, gphi, gpsi, gw1k, gw1q, gw2) = (
+            d as i64, dphi as i64, dpsi as i64,
+            (dphi * 256) as i64, (dpsi * 256) as i64, (256 * ix.di) as i64,
+        );
+        let (codes_g, scales_g) = ((self.nmax * ix.cb) as i64, self.nmax as i64);
+        let (no, yes) = (0i32, 1i32);
+        unsafe {
+            // código int4 del token nuevo (todas las cabezas KV): φ([k_t, k_{t-1}])
+            launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
+                kargs![ix.kpre.ptr, gd, nd, carry, gd, nphi, ix.wp("phi_w1", u0, dphi * 256), gw1k, ix.wp("phi_b1", u0, 256),
+                       ix.wp("k_mu", u0, dphi), ix.wp("k_sd", u0, dphi), gphi, ix.hid.ptr, dynp, no])?;
+            launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
+                kargs![ix.hid.ptr, ix.wp("phi_w2", u0, 256 * ix.di), gw2, ix.wp("phi_b2", u0, ix.di), null,
+                       ix.codes.at(u0 * self.nmax * ix.cb), codes_g, ix.scales.at(u0 * self.nmax * 2), scales_g, dynp, no])?;
+        }
+        if let Some(sec) = &ix.sectors {
+            let sec_off = u0 * sec.nsecmax;
+            let (sink_i, sec_sz_i, nsecmax_i) = (e.sink as i32, sec.sec_size as i32, sec.nsecmax as i32);
+            if let Some(tk) = &sec.ticket {
+                let gw2_tk = (256 * tk.di) as i64;
+                unsafe {
+                    launch(&tk.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
+                        kargs![ix.kpre.ptr, gd, nd, carry, gd, nphi, tk.wp("phi_w1", u0, dphi * 256), gw1k, tk.wp("phi_b1", u0, 256),
+                               tk.wp("k_mu", u0, dphi), tk.wp("k_sd", u0, dphi), gphi, tk.hid.ptr, dynp, no])?;
+                    launch(&tk.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
+                        kargs![tk.hid.ptr, tk.wp("phi_w2", u0, 256 * tk.di), gw2_tk, tk.wp("phi_b2", u0, tk.di), tk.z.ptr,
+                               null, zero_l, null, zero_l, dynp, no])?;
+                    launch(&sec.f_upd_sec, (nkv as u32, 1, 1), (32, 1, 1), 0, s,
+                        kargs![null, null, zero_l, tk.z.ptr, sink_i, sec_sz_i, nsecmax_i,
+                               sec.sec_lo.at(sec_off * sec.di), sec.sec_hi.at(sec_off * sec.di), sec.sec_sc.at(sec_off * 4), dynp])?;
+                }
+            } else {
+                let ldn = self.nmax as i64;
+                unsafe {
+                    launch(&sec.f_upd_sec, (nkv as u32, 1, 1), (32, 1, 1), 0, s,
+                        kargs![ix.codes.at(u0 * self.nmax * ix.cb), ix.scales.at(u0 * self.nmax * 2), ldn, null,
+                               sink_i, sec_sz_i, nsecmax_i,
+                               sec.sec_lo.at(sec_off * sec.di), sec.sec_hi.at(sec_off * sec.di), sec.sec_sc.at(sec_off * 4), dynp])?;
+                }
+            }
+        }
+        dtod_async(carry, ix.kpre.ptr, nkv * d * 4, s)?;
+        if pruned {
+            let nbmax = (self.nmax - e.sink) / e.block;
+            let (zero_n, ldn) = (0i32, self.nmax as i64);
+            let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * ix.cb);
+            let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
+            unsafe {
+                // consulta z = ψ(q del grupo)
+                launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
+                    kargs![ix.qpre.ptr, gpsi, npsi, ix.qpre.ptr, zero_l, npsi, ix.wp("psi_w1", u0, dpsi * 256), gw1q,
+                           ix.wp("psi_b1", u0, 256), ix.wp("q_mu", u0, dpsi), ix.wp("q_sd", u0, dpsi), gpsi, ix.hid.ptr, dynp, yes])?;
+                launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
+                    kargs![ix.hid.ptr, ix.wp("psi_w2", u0, 256 * ix.di), gw2, ix.wp("psi_b2", u0, ix.di), ix.z.ptr,
+                           null, zero_l, null, zero_l, dynp, yes])?;
+            }
+            if let Some(sec) = &ix.sectors {
+                let sec_off = u0 * sec.nsecmax;
+                let z_sec = if let Some(tk) = &sec.ticket {
+                    let gw2_tk = (256 * tk.di) as i64;
+                    unsafe {
+                        launch(&tk.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
+                            kargs![ix.qpre.ptr, gpsi, npsi, ix.qpre.ptr, zero_l, npsi, tk.wp("psi_w1", u0, dpsi * 256), gw1q,
+                                   tk.wp("psi_b1", u0, 256), tk.wp("q_mu", u0, dpsi), tk.wp("q_sd", u0, dpsi), gpsi, tk.hid.ptr, dynp, yes])?;
+                        launch(&tk.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
+                            kargs![tk.hid.ptr, tk.wp("psi_w2", u0, 256 * tk.di), gw2_tk, tk.wp("psi_b2", u0, tk.di), tk.z.ptr,
+                                   null, zero_l, null, zero_l, dynp, yes])?;
+                    }
+                    tk.z.ptr
+                } else {
+                    ix.z.ptr
+                };
+                let (nsecmax_i, bps_i, topk_i, mmax_i, ncand_max_i) = (
+                    sec.nsecmax as i32,
+                    sec.blks_per_sec as i32,
+                    sec.sec_topk as i32,
+                    sec.mmax as i32,
+                    sec.ncand_max as i32,
+                );
+                unsafe {
+                    // Etapa 1: cota superior bbox por sector → Top-M sectores
+                    launch(&sec.f_sec_score, (sec.nsecmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
+                        kargs![sec.sec_lo.at(sec_off * sec.di), sec.sec_hi.at(sec_off * sec.di), sec.sec_sc.at(sec_off * 4),
+                               z_sec, nsecmax_i, bps_i, sec.sec_scores.ptr, dynp])?;
+                    launch(&sec.f_sec_topk, (nkv as u32, 1, 1), (1024, 1, 1), 0, s,
+                        kargs![sec.sec_scores.ptr, dynp, bps_i, topk_i, sec.sec_sel.ptr, sec.sec_thr.ptr, mmax_i])?;
+                    // Etapa 2: puntuación int4 solo en los bloques de los Top-M sectores → Top-K bloques
+                    launch(&sec.f_blk_sec, (sec.ncand_max.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
+                        kargs![codes0, scales0, ix.z.ptr, ldn, sec.sec_sel.ptr, mmax_i, bps_i, topk_i,
+                               sec.bs_cand.ptr, sec.cand_blk.ptr, ncand_max_i, dynp])?;
+                    launch(&sec.f_top_sec, (nkv as u32, 1, 1), (1024, 1, 1), 0, s,
+                        kargs![sec.bs_cand.ptr, sec.cand_blk.ptr, ncand_max_i, bps_i, topk_i, mmax_i, dynp,
+                               ix.sel.ptr, ix.thr.ptr, kmax_i, kl_i])?;
+                    if also_full_bs {
+                        launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
+                            kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
+                    }
+                }
+            } else {
+                unsafe {
+                    launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
+                        kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
+                    launch(&ix.f_radix_dyn, (nkv as u32, 1, 1), (1024, 1, 1), 0, s,
+                        kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i, kl_i])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Encola un paso de decode completo (sin sincronizar). No depende de la posición: se puede capturar.
     fn enqueue_step(&self) -> Result<()> {
         let s = &self.stream;
@@ -86,42 +212,8 @@ impl Qwen2 {
                 }
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
-            if let (Some(ix), Some(li)) = (&self.index, li) {
-                let carry = ix.carry.at(li * nkv * d * 4);
-                let u0 = li * nkv;
-                let (dphi, dpsi) = (dm.dphi(), dm.dpsi());
-                let (nd, nphi, npsi, zero_l) = (d as i32, dphi as i32, dpsi as i32, 0i64);
-                let (gd, gphi, gpsi, gw1k, gw1q, gw2) = (d as i64, dphi as i64, dpsi as i64, (dphi * 256) as i64, (dpsi * 256) as i64, (256 * ix.di) as i64);
-                let (codes_g, scales_g) = ((self.nmax * ix.cb) as i64, self.nmax as i64);
-                let (no, yes) = (0i32, 1i32);
-                unsafe {
-                    // código int4 del token nuevo (todas las cabezas KV): φ([k_t, k_{t-1}])
-                    launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
-                        kargs![ix.kpre.ptr, gd, nd, carry, gd, nphi, ix.wp("phi_w1", u0, dphi * 256), gw1k, ix.wp("phi_b1", u0, 256),
-                               ix.wp("k_mu", u0, dphi), ix.wp("k_sd", u0, dphi), gphi, ix.hid.ptr, dynp, no])?;
-                    launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                        kargs![ix.hid.ptr, ix.wp("phi_w2", u0, 256 * ix.di), gw2, ix.wp("phi_b2", u0, ix.di), null,
-                               ix.codes.at(u0 * self.nmax * ix.cb), codes_g, ix.scales.at(u0 * self.nmax * 2), scales_g, dynp, no])?;
-                }
-                dtod_async(carry, ix.kpre.ptr, nkv * d * 4, s)?;
-                if pruned {
-                    let nbmax = (self.nmax - e.sink) / e.block;
-                    let (zero_n, ldn) = (0i32, self.nmax as i64);
-                    unsafe {
-                        // consulta z = ψ(q del grupo), puntuación de los bloques lejanos y top-K
-                        launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
-                            kargs![ix.qpre.ptr, gpsi, npsi, ix.qpre.ptr, zero_l, npsi, ix.wp("psi_w1", u0, dpsi * 256), gw1q,
-                                   ix.wp("psi_b1", u0, 256), ix.wp("q_mu", u0, dpsi), ix.wp("q_sd", u0, dpsi), gpsi, ix.hid.ptr, dynp, yes])?;
-                        launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                            kargs![ix.hid.ptr, ix.wp("psi_w2", u0, 256 * ix.di), gw2, ix.wp("psi_b2", u0, ix.di), ix.z.ptr,
-                                   null, zero_l, null, zero_l, dynp, yes])?;
-                        let codes0 = ix.codes.at((u0 * self.nmax + e.sink) * ix.cb);
-                        let scales0 = ix.scales.at((u0 * self.nmax + e.sink) * 2);
-                        launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
-                            kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
-                        launch(&ix.f_radix_dyn, (nkv as u32, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i, kl_i])?;
-                    }
-                }
+            if let Some(li) = li {
+                self.enqueue_index_layer(li, pruned, kl_i, false)?;
             }
             // lista de bloques que atiende la GPU: selección completa (KV en VRAM) o solo aciertos calientes
             let blist = match (pruned, ti, &self.tier) {

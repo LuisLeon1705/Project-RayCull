@@ -46,6 +46,19 @@ RTX 3070 de 8 GB de VRAM y 48 GB de RAM bajo Windows WDDM. Cada decisión remite
   `18 B/tok/cabeza` en `d=32`), cargados desde `raycull-tokidx-v1`. Con `d=32` el CLI ajusta automáticamente el trozo
   de prefill a `--cmax=1024` (límite de shared memory en `tok_scores_tiles`; `2048` en `d=16`). Ver
   `results/indice_d32.md`.
+- **Índice jerárquico por sectores (`--sector-size=S --sector-topk=M [--ticket-index=PATH]`):** búsqueda opcional en
+  2 etapas dentro del mismo CUDA Graph (`tokidx.cu`, sin impacto cuando está desactivada). Agrupa bloques contiguos en
+  sectores de `S` tokens (`S >= 64`, múltiplo de 16) con tickets `bbox [lo, hi]` int8 + escala f32:
+  - *Etapa 1:* cota superior exacta $\sum_d (\max(z_d,0)\,u_d + \min(z_d,0)\,l_d)$ vía `2× __dp4a` (`tok_sector_scores_bbox` +
+    `radix_topk_sec`) → Top-`M` sectores.
+  - *Etapa 2:* `tok_scores_i4_sectors` + `radix_topk_sectors` evalúa únicamente los `M × (S/16)` bloques candidatos
+    (reducción `32×` con `S=64, M=512` a 1M) y actualiza el ticket del token actual incrementalmente (`tok_update_sector_bbox_dyn`).
+  - *Modo híbrido (`--ticket-index=PATH`):* construye los tickets `d=32` en streaming durante el prefill (`merge=1`) sin
+    asignar tabla `[Nmax]` `d=32` en VRAM, mientras la Etapa 2 puntúa bloques `d=16` (`2,12 → 1,50 GiB` de índice a 1M,
+    `52,5 tok/s` reales y `22/32` combinado en `results/hito_sectores_tickets.md`).
+- **Alta precisión selectiva de `K` (`--k8-layers=a-b`):** en las capas indicadas (p. ej. `14-22`), guarda 4 bits bajos
+  adicionales de `K` (`arena_klo`, int8 asimétrico g64 en RAM, `19×` menos RMSE) y almacena `K` en `bf16` sin rotar en
+  la caché caliente de VRAM (`hot16_k`). Ver `results/hito_precision_k_1m.md`.
 
 ## 2. Paso de decode (capa `Memory`, dos niveles)
 
@@ -92,9 +105,10 @@ ev_join (side → stream principal) antes de step_finish                        
 | `kv` | `HotCache` CLOCK con fijado por paso, presupuesto de promoción y deduplicación |
 | `pool` | pool de hilos fijados por espera activa (`&mut self`, `catch_unwind` sin deadlock), compartido con `raycull-bench` |
 | `tier` | anillo bf16 + caché caliente int8 en VRAM, arena v4 + `kst` en RAM pinned, hilo coordinador + núcleo AVX2 |
-| `model` | `Qwen2` (bf16 e int4 g128, embedding en VRAM o RAM), `TokIndexGpu` (`d=16/32`), RoPE/YaRN y DCA |
-| `model::decode` | paso estático en CUDA Graph (`step`), buzón GPU↔CPU, `enable_tier` y migración |
-| `model::prefill` | prefill por trozos TC (`Dense`/`Sparse`), doble búfer por segmentos, `gather_tiles` y liberación de scratch |
+| `model` | `Qwen2` (bf16 e int4 g128, embedding en VRAM o RAM), `TokIndexGpu` (`d=16/32`, `SectorIndexGpu`/`TicketIndexGpu`), RoPE/YaRN y DCA |
+| `model::decode` | paso estático en CUDA Graph (`step`, selección plana o por sectores), buzón GPU↔CPU, `enable_tier` y migración |
+| `model::prefill` | prefill por trozos TC (`Dense`/`Sparse`), doble búfer por segmentos, `gather_tiles`, streaming de tickets y liberación de scratch |
+| `model::probe` / `sector_sim` | sonda diagnóstica `--probe=` (rango `tokidx` + `q·k` por capa/cabeza) y simulador offline `--sector-sim=1` |
 
 ## 4. Hitos completados y verificados
 
@@ -109,15 +123,21 @@ ev_join (side → stream principal) antes de step_finish                        
   todo en VRAM y ~47 tok/s a 1M.
 - **Presupuestos por capa e índice `d=32` (`results/indice_d32.md`):** `--layer-blocks` / `--layer-pblocks`, cubins
   `d=32` opcionales (`tokidx_i32`, `tokidx_d128_i32`) y recorte de búfer de descuantización (`DEQ_MAX`).
-- **Endurecimiento y tests:** separación de `tokidx_bench.cu`, purga de módulos E1 muertos, liberación post-prefill de
-  `pf`/`deq`, doble búfer real en `Dense`, y suite automatizada CPU + GPU (`cargo test --workspace` y `-- --ignored`).
+- **Endurecimiento y tests (`results/hito_auditoria_d32.md`):** separación de `tokidx_bench.cu`, purga de módulos E1 muertos,
+  liberación post-prefill de `pf`/`deq`, doble búfer real en `Dense`, y suite automatizada CPU + GPU (`10/10` + `6/6`).
+- **Sonda diagnóstica y `K8` selectivo (`results/diag_agujas_d32.md`, `results/hito_precision_k_1m.md`):** `--probe=`
+  y `--k8-layers=14-22` + `--layer-pblocks=14-22:512` elevan el multi-aguja a **`22/32`** (`10/16` a 512K + `12/16` a 1M)
+  a `39,7 tok/s` (`6,79 GiB` VRAM decode).
+- **Índice jerárquico por sectores (`results/hito_sectores_tickets.md`):** `--sector-size=64 --sector-topk=512` con modo
+  híbrido `--ticket-index=d32` sobre `--index=d16` empata **`22/32`** (`11/16` a 512K + `11/16` a 1M), acelera el decode
+  a 1M a **`52,5 tok/s` (`+32,2 %`)**, recorta 91 s de prefill (`785 s`) y reduce el índice a `1,50 GiB` (`6,56 GiB` VRAM decode).
 - **Pendiente (E6):** varios flujos en paralelo (micro-lotes) para amortizar la lectura de pesos.
 
 ## 5. Riesgos y límites conocidos
 
-1. **Multi-aguja a 512K/1M (16 agujas):** 7–8/16 a 512K y 11/16 a 1M con 128 bloques (`results/multiaguja_7b.md`,
-   `results/indice_d32.md`). Los fallos mezclan o sustituyen otra aguja; queda pendiente instrumentar el recall real
-   de los bloques de la aguja correcta por capa/cabeza dentro del motor.
+1. **Techo intrínseco en multi-aguja 1M (`Qwen2.5-7B-1M q4` + DCA):** la sonda `--probe=` y las pruebas con `pblocks=512`
+   y `K8` confirman que el límite restante (`~11–12/16` a 1M) corresponde a 3–4 agujas cuyos distractores empatan en
+   atención dentro del propio modelo 7B cuantizado, no al recall del índice (`d=32` las sitúa en el top `0,08 %`).
 2. **WDDM y techo de VRAM (8 GB):** el paginado del driver degrada bruscamente el prefill al acercarse a ~7,0 GiB;
    vigilar el ritmo de ingesta además de `mem_get_info`.
 3. **Geometría `G = 7`:** `tier.rs` y `model.rs` asumen `G = 7` (Qwen2.5-0.5B y 7B); soportar Llama-3/Mistral (`G=4`)

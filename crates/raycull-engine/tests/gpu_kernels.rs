@@ -7,6 +7,9 @@
 //!  3. Dual Chunk Attention en las 3 regiones (`intra` / `succ` / `inter`) en prefill TC, decode GPU y CPU tier.
 //!  4. Índice por token (`d=16` y `d=32`, `D=64` y `D=128`): `tok_codes_i4`, `tok_query_batch`,
 //!     `tok_scores_tiles`, `tok_mlp1`/`tok_mlp2`, `tok_scores_i4_ld` y `radix_topk_dyn` (empates y límites).
+//!  5. Precisión selectiva de `K` (`--k8-layers`): `kgroup_put(klo4)` → `attend_block_klo`, `tier_promote(bf16)` y `gather_tiles(klo4)`.
+//!  6. Índice jerárquico por sectores (`bbox [lo, hi]` int8): construcción, fusión por trozos, actualización
+//!     incremental, cota superior `2× __dp4a`, equivalencia plena y búsqueda selectiva en 2 etapas.
 use half::{bf16, f16};
 use raycull_cuda::*;
 use raycull_engine::tier::{attend_block, attend_block_klo, klo_bytes, kst_bytes, tile_bytes, tq_unrotate, PState, KGRP, TQ_LEVELS};
@@ -1261,5 +1264,318 @@ fn gpu_k8_arena_and_hot_bf16_roundtrip() -> Result<()> {
     let gpu = Gpu::new(0)?;
     check_k8_layer::<64>(&gpu, 14, 2)?;
     check_k8_layer::<128>(&gpu, 28, 4)?;
+    Ok(())
+}
+
+// =================================================================================================
+// 6. Índice jerárquico por sectores ("Tickets / Carpetas" bbox int8): construcción, fusión por
+//    trozos, actualización incremental, cota superior 2×dp4a, equivalencia plena y búsqueda 2-etapas
+// =================================================================================================
+
+fn check_sector_bbox(gpu: &Gpu, d: usize, nq: usize, nkv: usize, di: usize, sec_size: usize) -> Result<()> {
+    let cubin = tokidx_cubin(d, nq, nkv, di)?;
+    let m = gpu.module(cubin)?;
+    let f_build = m.func("tok_build_sectors_bbox")?;
+    let f_upd = m.func("tok_update_sector_bbox_dyn")?;
+    let f_sec_sc = m.func("tok_sector_scores_bbox")?;
+    let f_sec_top = m.func("radix_topk_sec")?;
+    let f_blk_sec = m.func("tok_scores_i4_sectors")?;
+    let f_top_sec = m.func("radix_topk_sectors")?;
+    let f_flat_sc = m.func("tok_scores_i4_ld")?;
+    let f_flat_top = m.func("radix_topk_dyn")?;
+    let s = Stream::new()?;
+
+    let cb = di / 2;
+    let sink = 64usize;
+    let bps = sec_size / 16;
+    // 35 bloques lejanos (560 tokens): no múltiplo de 4 ni de 8 → último sector parcial con huecos -FLT_MAX
+    let nb = 35usize;
+    let nfar = nb * 16;
+    let nmax = 768usize; // [0..64) sumidero, [64..624) lejanos, [624..768) margen para decode
+    let nbmax = (nmax - sink) / 16;
+    let nsecmax = nbmax.div_ceil(bps);
+    let nsec = nb.div_ceil(bps);
+
+    let mut rng = Rng::new(909 + d as u32 + di as u32 * 13 + sec_size as u32);
+    // Genera códigos int4 [-7, 7] y escalas f16 directamente en host para control exacto
+    let mut codes_h = vec![0u8; nkv * nmax * cb];
+    let mut scales_h = vec![f16::ZERO; nkv * nmax];
+    let mut c_real = vec![0f32; nkv * nmax * di];
+    for g in 0..nkv {
+        for t in 0..nmax {
+            let sc = f16::from_f32(0.05 + 0.15 * rng.sym().abs());
+            scales_h[g * nmax + t] = sc;
+            let scf = sc.to_f32();
+            // Inyecta picos sintéticos en 3 sectores para variar la distribución de puntuaciones
+            let boost = if t >= sink && ((t - sink) / sec_size == 2 || (t - sink) / sec_size == nsec - 1) && (t % 16 == 3) {
+                3.0f32
+            } else {
+                1.0f32
+            };
+            let sc2 = f16::from_f32((scf * boost).min(1.5));
+            scales_h[g * nmax + t] = sc2;
+            let scf2 = sc2.to_f32();
+            for dim in 0..di {
+                let q = ((rng.next() % 15) as i32) - 7; // [-7, 7]
+                c_real[(g * nmax + t) * di + dim] = q as f32 * scf2;
+                let byte_i = (g * nmax + t) * cb + (dim / 2);
+                let nib = (q & 0xF) as u8;
+                if dim & 1 == 0 {
+                    codes_h[byte_i] = (codes_h[byte_i] & 0xF0) | nib;
+                } else {
+                    codes_h[byte_i] = (codes_h[byte_i] & 0x0F) | (nib << 4);
+                }
+            }
+        }
+    }
+    let z_h: Vec<f32> = (0..nkv * di).map(|_| rng.sym() * 1.5).collect();
+
+    let codes_d = gpu.alloc(codes_h.len())?;
+    let scales_d = gpu.alloc(scales_h.len() * 2)?;
+    let z_d = gpu.alloc(z_h.len() * 4)?;
+    htod(codes_d.ptr, &codes_h)?;
+    htod(scales_d.ptr, &scales_h)?;
+    htod(z_d.ptr, &z_h)?;
+
+    let sec_lo = gpu.alloc(nkv * nsecmax * di)?;
+    let sec_hi = gpu.alloc(nkv * nsecmax * di)?;
+    let sec_sc = gpu.alloc(nkv * nsecmax * 4)?;
+    let sec_lo_m = gpu.alloc(nkv * nsecmax * di)?;
+    let sec_hi_m = gpu.alloc(nkv * nsecmax * di)?;
+    let sec_sc_m = gpu.alloc(nkv * nsecmax * 4)?;
+    memset_async(sec_sc.ptr, 0, sec_sc.bytes, &s)?;
+    memset_async(sec_sc_m.ptr, 0, sec_sc_m.bytes, &s)?;
+
+    // 6A) Construcción en una sola pasada (merge=0) vs streaming por trozos desalineados de 80 tokens (merge=1)
+    let codes0 = codes_d.at(sink * cb);
+    let scales0 = scales_d.at(sink * 2);
+    unsafe {
+        launch(&f_build, (nsec as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![codes0, scales0, nmax as i64, 0i32, nfar as i32, 0i32, sec_size as i32, nsecmax as i32,
+                   sec_lo.ptr, sec_hi.ptr, sec_sc.ptr, 0i32])?;
+    }
+    let chunk_sz = 80usize; // desalineado frente a 64 y 128
+    let mut tb = 0usize;
+    while tb < nfar {
+        let nt = chunk_sz.min(nfar - tb);
+        let s0 = tb / sec_size;
+        let s1 = (tb + nt - 1) / sec_size;
+        unsafe {
+            launch(&f_build, ((s1 - s0 + 1) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+                kargs![codes_d.at((sink + tb) * cb), scales_d.at((sink + tb) * 2), nmax as i64,
+                       tb as i32, nt as i32, s0 as i32, sec_size as i32, nsecmax as i32,
+                       sec_lo_m.ptr, sec_hi_m.ptr, sec_sc_m.ptr, 1i32])?;
+        }
+        tb += nt;
+    }
+    s.sync()?;
+
+    // Verifica que ambos (single-pass y chunk-merged) encierran estrictamente todos los vectores c_real
+    let mut lo_h = vec![0i8; nkv * nsecmax * di];
+    let mut hi_h = vec![0i8; nkv * nsecmax * di];
+    let mut sc_h = vec![0f32; nkv * nsecmax];
+    let mut lo_m = vec![0i8; nkv * nsecmax * di];
+    let mut hi_m = vec![0i8; nkv * nsecmax * di];
+    let mut sc_m = vec![0f32; nkv * nsecmax];
+    dtoh(&mut lo_h, sec_lo.ptr)?;
+    dtoh(&mut hi_h, sec_hi.ptr)?;
+    dtoh(&mut sc_h, sec_sc.ptr)?;
+    dtoh(&mut lo_m, sec_lo_m.ptr)?;
+    dtoh(&mut hi_m, sec_hi_m.ptr)?;
+    dtoh(&mut sc_m, sec_sc_m.ptr)?;
+    for g in 0..nkv {
+        for sec in 0..nsec {
+            let s_idx = g * nsecmax + sec;
+            assert!(sc_h[s_idx] > 0.0 && sc_m[s_idx] > 0.0, "escala cero en g={g} sec={sec}");
+            let t0 = sec * sec_size;
+            let t1 = ((sec + 1) * sec_size).min(nfar);
+            for t in t0..t1 {
+                for dim in 0..di {
+                    let v = c_real[(g * nmax + sink + t) * di + dim];
+                    let lo1 = lo_h[s_idx * di + dim] as f32 * sc_h[s_idx];
+                    let hi1 = hi_h[s_idx * di + dim] as f32 * sc_h[s_idx];
+                    let lo2 = lo_m[s_idx * di + dim] as f32 * sc_m[s_idx];
+                    let hi2 = hi_m[s_idx * di + dim] as f32 * sc_m[s_idx];
+                    assert!(v >= lo1 - 1e-5 && v <= hi1 + 1e-5, "single-pass bbox fallo g={g} s={sec} t={t} d={dim}: {v} fuera de [{lo1}, {hi1}]");
+                    assert!(v >= lo2 - 1e-5 && v <= hi2 + 1e-5, "merged bbox fallo g={g} s={sec} t={t} d={dim}: {v} fuera de [{lo2}, {hi2}]");
+                }
+            }
+        }
+    }
+
+    // 6B) Cota superior exacta de Etapa 1 frente a puntuación plana tok_scores_i4_ld
+    let kmax = 12usize;
+    let k_req = 10usize;
+    let dyn_val = StepDyn {
+        pos: (sink + nfar + 16) as i32,
+        pruned: 1,
+        local0: (sink + nfar) as i32,
+        nfar: nfar as i32,
+        nb: nb as i32,
+        k: k_req as i32,
+        qscale: 1.0,
+        ..Default::default()
+    };
+    let dyn_d = gpu.alloc(std::mem::size_of::<StepDyn>())?;
+    htod(dyn_d.ptr, std::slice::from_ref(&dyn_val))?;
+
+    let bs_flat = gpu.alloc(nkv * nb * 4)?;
+    let sel_flat = gpu.alloc(nkv * kmax * 4)?;
+    let thr_flat = gpu.alloc(nkv * 4)?;
+    let sec_scores = gpu.alloc(nkv * nsecmax * 4)?;
+    unsafe {
+        launch(&f_flat_sc, (nb.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![codes0, scales0, z_d.ptr, 0i32, nmax as i64, bs_flat.ptr, dyn_d.ptr])?;
+        launch(&f_flat_top, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![bs_flat.ptr, dyn_d.ptr, sel_flat.ptr, thr_flat.ptr, kmax as i32, 0i32])?;
+        launch(&f_sec_sc, (nsecmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![sec_lo.ptr, sec_hi.ptr, sec_sc.ptr, z_d.ptr, nsecmax as i32, bps as i32, sec_scores.ptr, dyn_d.ptr])?;
+    }
+    s.sync()?;
+
+    let mut flat_bs_h = vec![0f32; nkv * nb];
+    let mut flat_sel_h = vec![0i32; nkv * kmax];
+    let mut sec_sc_out = vec![0f32; nkv * nsec];
+    dtoh(&mut flat_bs_h, bs_flat.ptr)?;
+    dtoh(&mut flat_sel_h, sel_flat.ptr)?;
+    dtoh(&mut sec_sc_out, sec_scores.ptr)?;
+    for g in 0..nkv {
+        for b in 0..nb {
+            let sec = b / bps;
+            let b_sc = flat_bs_h[g * nb + b];
+            let s_sc = sec_sc_out[g * nsec + sec];
+            assert!(s_sc + 1e-4 >= b_sc, "cota superior bbox violada (d={di} ss={sec_size}) g={g} b={b} s={sec}: sec={s_sc} < blk={b_sc}");
+        }
+    }
+
+    // 6C) Equivalencia exacta con la búsqueda plana cuando sec_topk >= nsec (incluyendo último sector parcial)
+    let mmax_full = nsecmax;
+    let ncand_full = mmax_full * bps;
+    let sec_sel = gpu.alloc(nkv * mmax_full * 4)?;
+    let sec_thr = gpu.alloc(nkv * 4)?;
+    let bs_cand = gpu.alloc(nkv * ncand_full * 4)?;
+    let cand_blk = gpu.alloc(nkv * ncand_full * 4)?;
+    let sel_2s = gpu.alloc(nkv * kmax * 4)?;
+    let thr_2s = gpu.alloc(nkv * 4)?;
+    unsafe {
+        launch(&f_sec_top, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![sec_scores.ptr, dyn_d.ptr, bps as i32, (nsec + 4) as i32, sec_sel.ptr, sec_thr.ptr, mmax_full as i32])?;
+        launch(&f_blk_sec, (ncand_full.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![codes0, scales0, z_d.ptr, nmax as i64, sec_sel.ptr, mmax_full as i32, bps as i32, (nsec + 4) as i32,
+                   bs_cand.ptr, cand_blk.ptr, ncand_full as i32, dyn_d.ptr])?;
+        launch(&f_top_sec, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![bs_cand.ptr, cand_blk.ptr, ncand_full as i32, bps as i32, (nsec + 4) as i32, mmax_full as i32,
+                   dyn_d.ptr, sel_2s.ptr, thr_2s.ptr, kmax as i32, 0i32])?;
+    }
+    s.sync()?;
+    let mut sel_full_h = vec![0i32; nkv * kmax];
+    dtoh(&mut sel_full_h, sel_2s.ptr)?;
+    for g in 0..nkv {
+        let mut a: Vec<i32> = flat_sel_h[g * kmax..g * kmax + k_req].to_vec();
+        let mut b: Vec<i32> = sel_full_h[g * kmax..g * kmax + k_req].to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "d={di} ss={sec_size} g={g}: equivalencia plana cuando sec_topk >= nsec");
+    }
+
+    // 6D) Búsqueda selectiva en 2 etapas (sec_topk = 4 < nsec) con presupuesto de capa kl = 12
+    let sec_topk = 4usize.min(nsec - 1);
+    let kl_req = ((sec_topk - 1) * bps + 1).min(kmax);
+    let ncand_sel = sec_topk * bps;
+    unsafe {
+        launch(&f_sec_top, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![sec_scores.ptr, dyn_d.ptr, bps as i32, sec_topk as i32, sec_sel.ptr, sec_thr.ptr, mmax_full as i32])?;
+        launch(&f_blk_sec, (ncand_sel.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![codes0, scales0, z_d.ptr, nmax as i64, sec_sel.ptr, mmax_full as i32, bps as i32, sec_topk as i32,
+                   bs_cand.ptr, cand_blk.ptr, ncand_full as i32, dyn_d.ptr])?;
+        launch(&f_top_sec, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![bs_cand.ptr, cand_blk.ptr, ncand_full as i32, bps as i32, sec_topk as i32, mmax_full as i32,
+                   dyn_d.ptr, sel_2s.ptr, thr_2s.ptr, kmax as i32, kl_req as i32])?;
+    }
+    s.sync()?;
+    let mut sec_sel_h = vec![0i32; nkv * mmax_full];
+    let mut sel_part_h = vec![0i32; nkv * kmax];
+    dtoh(&mut sec_sel_h, sec_sel.ptr)?;
+    dtoh(&mut sel_part_h, sel_2s.ptr)?;
+    for g in 0..nkv {
+        let chosen_secs: Vec<usize> = sec_sel_h[g * mmax_full..g * mmax_full + sec_topk].iter().map(|&x| x as usize).collect();
+        let mut ref_cands: Vec<(f32, usize)> = Vec::new();
+        for &sec in &chosen_secs {
+            assert!(sec < nsec, "sector fuera de rango: {sec}");
+            for off in 0..bps {
+                let blk = sec * bps + off;
+                if blk < nb {
+                    ref_cands.push((flat_bs_h[g * nb + blk], blk));
+                }
+            }
+        }
+        ref_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut want_blks: Vec<usize> = ref_cands[..kl_req].iter().map(|x| x.1).collect();
+        want_blks.sort_unstable();
+        let mut got_blks: Vec<usize> = sel_part_h[g * kmax..g * kmax + kl_req].iter().map(|&x| x as usize).collect();
+        for &blk in &got_blks {
+            assert!(blk < nb, "bloque fuera de rango en 2 etapas: {blk} >= {nb}");
+            assert!(chosen_secs.contains(&(blk / bps)), "bloque {blk} no pertenece a los Top-{sec_topk} sectores");
+        }
+        got_blks.sort_unstable();
+        got_blks.dedup();
+        assert_eq!(got_blks.len(), kl_req, "bloques duplicados en salida de 2 etapas");
+        assert_eq!(got_blks, want_blks, "d={di} ss={sec_size} g={g}: top-K de 2 etapas vs referencia exacta");
+    }
+
+    // 6E) Actualización incremental tok_update_sector_bbox_dyn: expansión int4 + reinicio en frontera vía f32 (híbrido)
+    let pos_mid = sink + nfar; // cae dentro del último sector parcial (rel % sec_size != 0)
+    let sec_mid = (pos_mid - sink) / sec_size;
+    let dyn_mid = StepDyn { pos: pos_mid as i32, pruned: 1, ..Default::default() };
+    htod(dyn_d.ptr, std::slice::from_ref(&dyn_mid))?;
+    unsafe {
+        launch(&f_upd, (nkv as u32, 1, 1), (32, 1, 1), 0, &s,
+            kargs![codes_d.ptr, scales_d.ptr, nmax as i64, 0u64, sink as i32, sec_size as i32, nsecmax as i32,
+                   sec_lo.ptr, sec_hi.ptr, sec_sc.ptr, dyn_d.ptr])?;
+    }
+    // Frontera de sector nuevo con c_f32 (modo híbrido)
+    let pos_new = sink + nsec * sec_size; // rel % sec_size == 0 → debe reiniciar sin mezclar basura previa
+    let c_f32_h: Vec<f32> = (0..nkv * di).map(|i| if i % 2 == 0 { 4.25 } else { -3.75 }).collect();
+    let c_f32_d = gpu.alloc(c_f32_h.len() * 4)?;
+    htod(c_f32_d.ptr, &c_f32_h)?;
+    let dyn_new = StepDyn { pos: pos_new as i32, pruned: 1, ..Default::default() };
+    htod(dyn_d.ptr, std::slice::from_ref(&dyn_new))?;
+    unsafe {
+        launch(&f_upd, (nkv as u32, 1, 1), (32, 1, 1), 0, &s,
+            kargs![0u64, 0u64, 0i64, c_f32_d.ptr, sink as i32, sec_size as i32, nsecmax as i32,
+                   sec_lo.ptr, sec_hi.ptr, sec_sc.ptr, dyn_d.ptr])?;
+    }
+    s.sync()?;
+    dtoh(&mut lo_h, sec_lo.ptr)?;
+    dtoh(&mut hi_h, sec_hi.ptr)?;
+    dtoh(&mut sc_h, sec_sc.ptr)?;
+    for g in 0..nkv {
+        let s_mid = g * nsecmax + sec_mid;
+        let s_new = g * nsecmax + nsec;
+        for dim in 0..di {
+            let v_mid = c_real[(g * nmax + pos_mid) * di + dim];
+            let lo1 = lo_h[s_mid * di + dim] as f32 * sc_h[s_mid];
+            let hi1 = hi_h[s_mid * di + dim] as f32 * sc_h[s_mid];
+            assert!(v_mid >= lo1 - 1e-4 && v_mid <= hi1 + 1e-4, "update int4 g={g} d={dim}: {v_mid} fuera de [{lo1}, {hi1}]");
+            let v_new = c_f32_h[g * di + dim];
+            let lo2 = lo_h[s_new * di + dim] as f32 * sc_h[s_new];
+            let hi2 = hi_h[s_new * di + dim] as f32 * sc_h[s_new];
+            assert!(v_new >= lo2 - 1e-4 && v_new <= hi2 + 1e-4 && (hi2 - lo2) < 0.1,
+                "update híbrido frontera g={g} d={dim}: {v_new} en [{lo2}, {hi2}]");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requiere GPU CUDA"]
+fn gpu_sector_tickets_bbox_two_stage() -> Result<()> {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new(0)?;
+    check_sector_bbox(&gpu, 64, 14, 2, 16, 64)?;
+    check_sector_bbox(&gpu, 64, 14, 2, 32, 128)?;
+    check_sector_bbox(&gpu, 128, 28, 4, 16, 64)?;
+    check_sector_bbox(&gpu, 128, 28, 4, 32, 64)?;
+    check_sector_bbox(&gpu, 128, 28, 4, 32, 128)?;
     Ok(())
 }

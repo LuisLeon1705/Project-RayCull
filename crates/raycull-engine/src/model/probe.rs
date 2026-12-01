@@ -303,39 +303,10 @@ impl Qwen2 {
                 }
             }
             let pruned = self.ecfg.layers[l] == LayerPolicy::Memory && li.is_some();
-            if let (Some(ix), Some(li)) = (&self.index, li) {
-                let carry = ix.carry.at(li * nkv * d * 4);
-                let u0_ix = li * nkv;
-                let (dphi, dpsi) = (dm.dphi(), dm.dpsi());
-                let (nd, nphi, npsi, zero_l) = (d as i32, dphi as i32, dpsi as i32, 0i64);
-                let (gd, gphi, gpsi, gw1k, gw1q, gw2) = (d as i64, dphi as i64, dpsi as i64, (dphi * 256) as i64, (dpsi * 256) as i64, (256 * ix.di) as i64);
-                let (codes_g, scales_g) = ((self.nmax * ix.cb) as i64, self.nmax as i64);
-                let (no, yes) = (0i32, 1i32);
-                unsafe {
-                    launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
-                        kargs![ix.kpre.ptr, gd, nd, carry, gd, nphi, ix.wp("phi_w1", u0_ix, dphi * 256), gw1k, ix.wp("phi_b1", u0_ix, 256),
-                               ix.wp("k_mu", u0_ix, dphi), ix.wp("k_sd", u0_ix, dphi), gphi, ix.hid.ptr, dynp, no])?;
-                    launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                        kargs![ix.hid.ptr, ix.wp("phi_w2", u0_ix, 256 * ix.di), gw2, ix.wp("phi_b2", u0_ix, ix.di), null,
-                               ix.codes.at(u0_ix * self.nmax * ix.cb), codes_g, ix.scales.at(u0_ix * self.nmax * 2), scales_g, dynp, no])?;
-                }
-                dtod_async(carry, ix.kpre.ptr, nkv * d * 4, s)?;
+            if let Some(li) = li {
+                self.enqueue_index_layer(li, pruned, kl_i, true)?;
                 if pruned {
-                    let nbmax = (self.nmax - e.sink) / e.block;
-                    let (zero_n, ldn) = (0i32, self.nmax as i64);
-                    unsafe {
-                        launch(&ix.f_mlp1, (8, nkv as u32, 1), (256, 1, 1), 0, s,
-                            kargs![ix.qpre.ptr, gpsi, npsi, ix.qpre.ptr, zero_l, npsi, ix.wp("psi_w1", u0_ix, dpsi * 256), gw1q,
-                                   ix.wp("psi_b1", u0_ix, 256), ix.wp("q_mu", u0_ix, dpsi), ix.wp("q_sd", u0_ix, dpsi), gpsi, ix.hid.ptr, dynp, yes])?;
-                        launch(&ix.f_mlp2, (nkv as u32, 1, 1), (256, 1, 1), 0, s,
-                            kargs![ix.hid.ptr, ix.wp("psi_w2", u0_ix, 256 * ix.di), gw2, ix.wp("psi_b2", u0_ix, ix.di), ix.z.ptr,
-                                   null, zero_l, null, zero_l, dynp, yes])?;
-                        let codes0 = ix.codes.at((u0_ix * self.nmax + e.sink) * ix.cb);
-                        let scales0 = ix.scales.at((u0_ix * self.nmax + e.sink) * 2);
-                        launch(&ix.f_score, (nbmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, s,
-                            kargs![codes0, scales0, ix.z.ptr, zero_n, ldn, ix.bs.ptr, dynp])?;
-                        launch(&ix.f_radix_dyn, (nkv as u32, 1, 1), (1024, 1, 1), 0, s, kargs![ix.bs.ptr, dynp, ix.sel.ptr, ix.thr.ptr, kmax_i, kl_i])?;
-                    }
+                    let ix = self.index.as_ref().unwrap();
                     // Punto de inspección: sincroniza ANTES de `tier_post` (el worker CPU sigue dormido para esta capa)
                     if nb > 0 {
                         s.sync()?;

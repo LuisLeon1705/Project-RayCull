@@ -28,8 +28,10 @@ __device__ __forceinline__ void bucket_body(const float* __restrict__ sc, int NB
     float mn = FLT_MAX, mx = -FLT_MAX;
     for (int i = threadIdx.x; i < NB; i += blockDim.x) {
         const float v = s[i];
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
+        if (v > -FLT_MAX) {
+            mn = fminf(mn, v);
+            mx = fmaxf(mx, v);
+        }
     }
     for (int o = 16; o > 0; o >>= 1) {
         mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, o));
@@ -43,7 +45,10 @@ __device__ __forceinline__ void bucket_body(const float* __restrict__ sc, int NB
     for (int w = 1; w < nw; ++w) { mn = fminf(mn, rmn[w]); mx = fmaxf(mx, rmx[w]); }
     const float scale = mx > mn ? (float)NBK / (mx - mn) : 0.f;
 #define BUCKET(v) max(0, min(NBK - 1, (int)(((v) - mn) * scale)))
-    for (int i = threadIdx.x; i < NB; i += blockDim.x) atomicAdd(&hist[BUCKET(s[i])], 1);
+    for (int i = threadIdx.x; i < NB; i += blockDim.x) {
+        const float v = s[i];
+        if (v > -FLT_MAX) atomicAdd(&hist[BUCKET(v)], 1);
+    }
     __syncthreads();
     if (warp == 0) {  // cubeta frontera: suma desde arriba, 64 cubetas por hilo
         const int top = NBK - 1 - lane * (NBK / 32);
@@ -73,9 +78,12 @@ __device__ __forceinline__ void bucket_body(const float* __restrict__ sc, int NB
     const unsigned lt = (1u << lane) - 1u;
     for (int base = 0; base < NB; base += blockDim.x) {
         const int i = base + threadIdx.x;
-        float v = 0.f;
+        float v = -FLT_MAX;
         int b = -1;
-        if (i < NB) { v = s[i]; b = BUCKET(v); }
+        if (i < NB) {
+            v = s[i];
+            if (v > -FLT_MAX) b = BUCKET(v);
+        }
         const bool gt = b > bstar, eq = b == bstar;
         const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
         int og = 0, oe = 0;
@@ -482,5 +490,290 @@ tok_scores_tiles(const uint8_t* __restrict__ codes, const __half* __restrict__ s
             best = fmaxf(best, bq * zs[q]);
         }
         sc[((size_t)g * ntiles + tile) * nb + b] = best;
+    }
+}
+
+// =====================================================================================================
+// Índice jerárquico por sectores ("Tickets / Carpetas") con caja delimitadora bbox [lo, hi] en int8:
+//   Etapa 1: cota superior exacta Σ max(z_d·lo_d, z_d·hi_d) vía 2× __dp4a → Top-M sectores.
+//   Etapa 2: puntuación int4 dp4a y top-K exacto únicamente sobre los bloques de esos Top-M sectores.
+// =====================================================================================================
+
+// Construye o fusiona (merge != 0) los tickets bbox [lo, hi] en int8 + escala f32 para sectores contiguos.
+// `codes` [nu_batch][ld][CB] y `scales` [nu_batch][ld] contienen `n_toks` tokens consecutivos cuyas posiciones
+// relativas al sumidero son `[tok_base, tok_base + n_toks)`.
+// Grid: (nsec_chunk, nu_batch, 1), block: (256, 1, 1) (8 warps × 32 hilos; el carril d < DIDX lleva la dim d).
+extern "C" __global__ void __launch_bounds__(256)
+tok_build_sectors_bbox(const uint8_t* __restrict__ codes, const __half* __restrict__ scales, long long ld,
+                       int tok_base, int n_toks, int sec0, int sec_size, int nsecmax,
+                       int8_t* __restrict__ sec_lo, int8_t* __restrict__ sec_hi, float* __restrict__ sec_sc, int merge) {
+    const int s = sec0 + blockIdx.x;
+    if (s >= nsecmax) return;
+    const int u = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int s_start = s * sec_size;
+    const int s_end = s_start + sec_size;
+    const int t0 = max(s_start, tok_base);
+    const int t1 = min(s_end, tok_base + n_toks);
+    if (t0 >= t1) return;
+
+    float lo = FLT_MAX, hi = -FLT_MAX;
+    if (lane < DIDX) {
+        const size_t base_u = (size_t)u * ld;
+        const int word_i = lane >> 3;
+        const int nib_sh = 4 * (lane & 7);
+        for (int t = t0 + warp; t < t1; t += 8) {
+            const size_t idx = base_u + (size_t)(t - tok_base);
+            const float sc = __half2float(scales[idx]);
+            unsigned w[NW];
+            load_code(codes + idx * CB, w);
+            const int nib = ((int)(w[word_i] >> nib_sh) << 28) >> 28;
+            const float v = (float)nib * sc;
+            lo = fminf(lo, v);
+            hi = fmaxf(hi, v);
+        }
+    }
+    __shared__ float slo[8][32];
+    __shared__ float shi[8][32];
+    slo[warp][lane] = lo;
+    shi[warp][lane] = hi;
+    __syncthreads();
+
+    if (warp == 0) {
+        const size_t sec_idx = (size_t)u * nsecmax + s;
+        if (lane < DIDX) {
+            float mlo = slo[0][lane], mhi = shi[0][lane];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                mlo = fminf(mlo, slo[w][lane]);
+                mhi = fmaxf(mhi, shi[w][lane]);
+            }
+            if (merge) {
+                const float prev_sc = sec_sc[sec_idx];
+                if (prev_sc > 0.f) {
+                    mlo = fminf(mlo, (float)sec_lo[sec_idx * DIDX + lane] * prev_sc);
+                    mhi = fmaxf(mhi, (float)sec_hi[sec_idx * DIDX + lane] * prev_sc);
+                }
+            }
+            lo = mlo;
+            hi = mhi;
+        } else {
+            lo = 0.f;
+            hi = 0.f;
+        }
+        float am = lane < DIDX ? fmaxf(fabsf(lo), fabsf(hi)) : 0.f;
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float sc = fmaxf(am, 1e-6f) / 127.f;
+        __syncwarp();
+        if (lane < DIDX) {
+            const int qlo = (int)fminf(fmaxf(floorf(lo / sc), -127.f), 127.f);
+            const int qhi = (int)fminf(fmaxf(ceilf(hi / sc), -127.f), 127.f);
+            sec_lo[sec_idx * DIDX + lane] = (int8_t)qlo;
+            sec_hi[sec_idx * DIDX + lane] = (int8_t)qhi;
+        }
+        if (lane == 0) sec_sc[sec_idx] = sc;
+    }
+}
+
+// Actualización incremental en decode (compatible con CUDA Graph): incorpora el código del token `dyn->pos`
+// al ticket bbox de su sector `s = (dyn->pos - sink) / sec_size`. Si `c_f32 != nullptr` (modo híbrido),
+// lee directamente `c_f32 [NKV][DIDX]`; si no, descuantiza `codes/scales` en `dyn->pos`.
+// Grid: (NKV, 1, 1), block: (32, 1, 1).
+extern "C" __global__ void __launch_bounds__(32)
+tok_update_sector_bbox_dyn(const uint8_t* __restrict__ codes, const __half* __restrict__ scales, long long ld,
+                           const float* __restrict__ c_f32, int sink, int sec_size, int nsecmax,
+                           int8_t* __restrict__ sec_lo, int8_t* __restrict__ sec_hi, float* __restrict__ sec_sc,
+                           const StepDyn* __restrict__ dyn) {
+    const int pos = dyn->pos;
+    if (pos < sink) return;
+    const int rel = pos - sink;
+    const int s = rel / sec_size;
+    if (s >= nsecmax) return;
+    const int g = blockIdx.x;
+    const int lane = threadIdx.x;
+    float v = 0.f;
+    if (lane < DIDX) {
+        if (c_f32) {
+            v = c_f32[(size_t)g * DIDX + lane];
+        } else {
+            const size_t idx = (size_t)g * ld + (size_t)pos;
+            unsigned w[NW];
+            load_code(codes + idx * CB, w);
+            const int nib = ((int)(w[lane >> 3] >> (4 * (lane & 7))) << 28) >> 28;
+            v = (float)nib * __half2float(scales[idx]);
+        }
+    }
+    const size_t sec_idx = (size_t)g * nsecmax + s;
+    float lo = v, hi = v;
+    if (lane < DIDX && (rel % sec_size) != 0) {
+        const float prev_sc = sec_sc[sec_idx];
+        if (prev_sc > 0.f) {
+            lo = fminf(lo, (float)sec_lo[sec_idx * DIDX + lane] * prev_sc);
+            hi = fmaxf(hi, (float)sec_hi[sec_idx * DIDX + lane] * prev_sc);
+        }
+    }
+    float am = lane < DIDX ? fmaxf(fabsf(lo), fabsf(hi)) : 0.f;
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = fmaxf(am, 1e-6f) / 127.f;
+    __syncwarp();
+    if (lane < DIDX) {
+        const int qlo = (int)fminf(fmaxf(floorf(lo / sc), -127.f), 127.f);
+        const int qhi = (int)fminf(fmaxf(ceilf(hi / sc), -127.f), 127.f);
+        sec_lo[sec_idx * DIDX + lane] = (int8_t)qlo;
+        sec_hi[sec_idx * DIDX + lane] = (int8_t)qhi;
+    }
+    if (lane == 0) sec_sc[sec_idx] = sc;
+}
+
+// Etapa 1: puntúa los `nsec = ceil(dyn->nb / blks_per_sec)` sectores activos por cota superior bbox vía 2× __dp4a.
+// Salida `sec_out [NKV][nsec]` (stride dinámico `nsec`). Grid: (ceil(nsecmax / 256), NKV, 1), block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256)
+tok_sector_scores_bbox(const int8_t* __restrict__ sec_lo, const int8_t* __restrict__ sec_hi,
+                       const float* __restrict__ sec_sc, const float* __restrict__ z,
+                       int nsecmax, int blks_per_sec, float* __restrict__ sec_out,
+                       const StepDyn* __restrict__ dyn) {
+    if (!dyn->pruned) return;
+    const int nsec = (dyn->nb + blks_per_sec - 1) / blks_per_sec;
+    if (nsec <= 0) return;
+    const int g = blockIdx.y;
+    __shared__ int szp[DIDX / 4];
+    __shared__ int szn[DIDX / 4];
+    __shared__ float szs;
+    if (threadIdx.x < 32) {
+        const float v = threadIdx.x < DIDX ? z[(size_t)g * DIDX + threadIdx.x] : 0.f;
+        float m = fabsf(v);
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float sc = fmaxf(m, 1e-12f) / 127.f;
+        __shared__ int qv[DIDX];
+        if (threadIdx.x < DIDX) qv[threadIdx.x] = max(-127, min(127, __float2int_rn(v / sc)));
+        __syncwarp();
+        if (threadIdx.x == 0) {
+            szs = sc;
+#pragma unroll
+            for (int k = 0; k < DIDX / 4; ++k) {
+                const int a = qv[4 * k], b = qv[4 * k + 1], c = qv[4 * k + 2], d = qv[4 * k + 3];
+                szp[k] = pack4(max(a, 0), max(b, 0), max(c, 0), max(d, 0));
+                szn[k] = pack4(min(a, 0), min(b, 0), min(c, 0), min(d, 0));
+            }
+        }
+    }
+    __syncthreads();
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= nsec) return;
+    const size_t idx = (size_t)g * nsecmax + s;
+    const int* lo_p = reinterpret_cast<const int*>(sec_lo + idx * DIDX);
+    const int* hi_p = reinterpret_cast<const int*>(sec_hi + idx * DIDX);
+    int acc = 0;
+#if DIDX == 16
+    const int4 lv = __ldg(reinterpret_cast<const int4*>(lo_p));
+    const int4 hv = __ldg(reinterpret_cast<const int4*>(hi_p));
+    acc = __dp4a(hv.x, szp[0], acc); acc = __dp4a(lv.x, szn[0], acc);
+    acc = __dp4a(hv.y, szp[1], acc); acc = __dp4a(lv.y, szn[1], acc);
+    acc = __dp4a(hv.z, szp[2], acc); acc = __dp4a(lv.z, szn[2], acc);
+    acc = __dp4a(hv.w, szp[3], acc); acc = __dp4a(lv.w, szn[3], acc);
+#else
+    const int4 lv0 = __ldg(reinterpret_cast<const int4*>(lo_p));
+    const int4 lv1 = __ldg(reinterpret_cast<const int4*>(lo_p + 4));
+    const int4 hv0 = __ldg(reinterpret_cast<const int4*>(hi_p));
+    const int4 hv1 = __ldg(reinterpret_cast<const int4*>(hi_p + 4));
+    acc = __dp4a(hv0.x, szp[0], acc); acc = __dp4a(lv0.x, szn[0], acc);
+    acc = __dp4a(hv0.y, szp[1], acc); acc = __dp4a(lv0.y, szn[1], acc);
+    acc = __dp4a(hv0.z, szp[2], acc); acc = __dp4a(lv0.z, szn[2], acc);
+    acc = __dp4a(hv0.w, szp[3], acc); acc = __dp4a(lv0.w, szn[3], acc);
+    acc = __dp4a(hv1.x, szp[4], acc); acc = __dp4a(lv1.x, szn[4], acc);
+    acc = __dp4a(hv1.y, szp[5], acc); acc = __dp4a(lv1.y, szn[5], acc);
+    acc = __dp4a(hv1.z, szp[6], acc); acc = __dp4a(lv1.z, szn[6], acc);
+    acc = __dp4a(hv1.w, szp[7], acc); acc = __dp4a(lv1.w, szn[7], acc);
+#endif
+    sec_out[(size_t)g * nsec + s] = (float)acc * __ldg(sec_sc + idx) * szs;
+}
+
+// Top-M sectores por cabeza KV (Etapa 1). Si `nsec <= sec_topk`, emite `0..nsec` directamente.
+// Grid: (NKV, 1, 1), block: (1024, 1, 1).
+extern "C" __global__ void __launch_bounds__(1024)
+radix_topk_sec(const float* __restrict__ sec_out, const StepDyn* __restrict__ dyn,
+               int blks_per_sec, int sec_topk, int* __restrict__ sec_sel,
+               unsigned* __restrict__ sec_thr, int mmax) {
+    if (!dyn->pruned) return;
+    const int nsec = (dyn->nb + blks_per_sec - 1) / blks_per_sec;
+    if (nsec <= 0) return;
+    const int m_eff = min(sec_topk, min(nsec, mmax));
+    if (m_eff >= nsec) {
+        int* out = sec_sel + (size_t)blockIdx.x * mmax;
+        for (int i = threadIdx.x; i < nsec; i += blockDim.x) out[i] = i;
+        if (threadIdx.x == 0) sec_thr[blockIdx.x] = 0u;
+        return;
+    }
+    bucket_body(sec_out, nsec, m_eff, sec_sel, sec_thr, mmax);
+}
+
+// Etapa 2: puntúa en int4 dp4a solo los `ncand = m_eff * blks_per_sec` bloques dentro de los Top-M sectores.
+// Escribe `bs_cand [NKV][ncand]` (stride dinámico) y `cand_blk [NKV][ncand_max]` (stride fijo).
+// Grid: (ceil(ncand_max / 256), NKV, 1), block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256)
+tok_scores_i4_sectors(const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
+                      const float* __restrict__ z, long long ld,
+                      const int* __restrict__ sec_sel, int mmax, int blks_per_sec, int sec_topk,
+                      float* __restrict__ bs_cand, int* __restrict__ cand_blk, int ncand_max,
+                      const StepDyn* __restrict__ dyn) {
+    if (!dyn->pruned) return;
+    const int nb = dyn->nb;
+    const int nsec = (nb + blks_per_sec - 1) / blks_per_sec;
+    if (nsec <= 0) return;
+    const int m_eff = min(sec_topk, min(nsec, mmax));
+    const int ncand = m_eff * blks_per_sec;
+    const int qi = blockIdx.y;
+    __shared__ int sq[2 * NW];
+    __shared__ float szs;
+    quant_zd(z + (size_t)qi * DIDX, sq, &szs);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ncand) return;
+    const int s = sec_sel[(size_t)qi * mmax + i / blks_per_sec];
+    const int b = s * blks_per_sec + (i % blks_per_sec);
+    cand_blk[(size_t)qi * ncand_max + i] = b;
+    if (b >= nb) {
+        bs_cand[(size_t)qi * ncand + i] = -FLT_MAX;
+        return;
+    }
+    int zq[2 * NW];
+#pragma unroll
+    for (int k = 0; k < 2 * NW; ++k) zq[k] = sq[k];
+    const size_t t0 = (size_t)qi * ld + (size_t)b * S;
+    __half sh[S];
+    *reinterpret_cast<uint4*>(&sh[0]) = __ldg(reinterpret_cast<const uint4*>(scales + t0));
+    *reinterpret_cast<uint4*>(&sh[8]) = __ldg(reinterpret_cast<const uint4*>(scales + t0 + 8));
+    float best = -FLT_MAX;
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+        unsigned w[NW];
+        load_code(codes + (t0 + t) * CB, w);
+        best = fmaxf(best, (float)dot_code(w, zq) * __half2float(sh[t]));
+    }
+    bs_cand[(size_t)qi * ncand + i] = best * szs;
+}
+
+// Top-K exacto sobre los candidatos de la Etapa 2 y remapeo in-place de índice candidato → bloque lejano real.
+// Grid: (NKV, 1, 1), block: (1024, 1, 1).
+extern "C" __global__ void __launch_bounds__(1024)
+radix_topk_sectors(const float* __restrict__ bs_cand, const int* __restrict__ cand_blk, int ncand_max,
+                   int blks_per_sec, int sec_topk, int mmax, const StepDyn* __restrict__ dyn,
+                   int* __restrict__ out_idx, unsigned* __restrict__ out_thr, int kmax, int kl) {
+    if (!dyn->pruned) return;
+    const int nb = dyn->nb;
+    const int nsec = (nb + blks_per_sec - 1) / blks_per_sec;
+    if (nsec <= 0) return;
+    const int m_eff = min(sec_topk, min(nsec, mmax));
+    const int ncand = m_eff * blks_per_sec;
+    const int k_base = kl > 0 ? min(kl, min(nb, kmax)) : dyn->K;
+    const int k_eff = min(k_base, ncand);
+    if (k_eff <= 0) return;
+    bucket_body(bs_cand, ncand, k_eff, out_idx, out_thr, kmax);
+    __syncthreads();
+    const int qi = blockIdx.x;
+    int* out = out_idx + (size_t)qi * kmax;
+    const int* cblk = cand_blk + (size_t)qi * ncand_max;
+    for (int i = threadIdx.x; i < k_eff; i += blockDim.x) {
+        out[i] = cblk[out[i]];
     }
 }

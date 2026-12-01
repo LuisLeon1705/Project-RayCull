@@ -8,7 +8,7 @@
 //!   raycull multineedle --file=py/data/long/multi_N_K_S.json [...]   una ingesta y una pregunta por aguja (rebobinando)
 //!   raycull bench [--ctx=a,b] [--configs=densa,sparse-all,tier] [--modes=legacy,graph] [--hot=32768]
 use raycull_cuda::{Gpu, Result};
-use raycull_engine::model::{PrefillMode, ProbeTarget, Qwen2, StepProbe, TokIndexGpu, Q4_FILE};
+use raycull_engine::model::{NeedleCapture, PrefillMode, ProbeTarget, Qwen2, StepProbe, TokIndexGpu, Q4_FILE};
 use raycull_engine::tier::TierCfg;
 use raycull_engine::{config::ModelConfig, plan, weights, EngineConfig, Preset, QWEN05_MEMORY_LAYERS};
 use std::path::{Path, PathBuf};
@@ -90,6 +90,40 @@ fn tier_cfg(args: &[String]) -> TierCfg {
 
 fn index_path(args: &[String]) -> PathBuf {
     arg(args, "index").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("models/raycull_tokidx_qwen05_all24_d16.safetensors"))
+}
+
+/// Activa el índice jerárquico por sectores si se pasó `--sector-size=S` (> 0).
+/// Opcionales: `--sector-topk=M` (512 por defecto) y `--ticket-index=PATH` (modo híbrido).
+fn apply_sectors(args: &[String], gpu: &Gpu, q: &mut Qwen2) -> Result<Option<String>> {
+    let sec_size: usize = match arg(args, "sector-size") {
+        Some(v) => v.parse()?,
+        None => {
+            if arg(args, "sector-topk").is_some() || arg(args, "ticket-index").is_some() {
+                return Err("--sector-topk / --ticket-index requieren --sector-size=S".into());
+            }
+            return Ok(None);
+        }
+    };
+    if sec_size == 0 {
+        return Ok(None);
+    }
+    let sec_topk: usize = arg(args, "sector-topk").and_then(|v| v.parse().ok()).unwrap_or(512);
+    let ticket_path = arg(args, "ticket-index").map(PathBuf::from);
+    q.enable_sectors(gpu, sec_size, sec_topk, ticket_path.as_deref())?;
+    let ix = q.index.as_ref().unwrap();
+    let sec = ix.sectors.as_ref().unwrap();
+    let kind = if sec.ticket.is_some() {
+        format!("híbrido tickets d={}→blks d={}", sec.di, ix.di)
+    } else {
+        format!("puro d={}", ix.di)
+    };
+    Ok(Some(format!(
+        "sectores bbox {}/top{} ({kind}, tickets {:.1} MiB, índice {:.2} GiB)",
+        sec.sec_size,
+        sec.sec_topk,
+        sec.ticket_bytes() as f64 / (1u64 << 20) as f64,
+        gib(ix.vram_bytes() as f64),
+    )))
 }
 
 /// Imprime aciertos de la caché caliente y coste de la CPU desde la última instantánea.
@@ -404,6 +438,9 @@ fn real_main() -> Result<()> {
             q.use_graph = mode == "graph";
             if use_ix {
                 q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+                if let Some(info) = apply_sectors(&args, &gpu, &mut q)? {
+                    println!("índice jerárquico: {info}");
+                }
             }
             apply_dca(&args, &mut q, ids.len())?;
             let (free1, _) = gpu.mem_info()?;
@@ -474,6 +511,7 @@ fn real_main() -> Result<()> {
                 let cmax = cmax_arg(&args, true);
                 let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax, !native)?;
                 q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+                apply_sectors(&args, &gpu, &mut q)?;
                 apply_dca(&args, &mut q, ids.len())?;
                 if native {
                     q.enable_tier(&gpu, tier_cfg(&args), None)?;
@@ -551,6 +589,9 @@ fn real_main() -> Result<()> {
             let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax, !tiered)?;
             if !dense {
                 q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+                if let Some(info) = apply_sectors(&args, &gpu, &mut q)? {
+                    println!("índice jerárquico: {info}");
+                }
             }
             let dca_on = apply_dca(&args, &mut q, ids.len())?;
             // con Dual Chunk Attention las posiciones de RoPE no pasan de chunk_size: sin YaRN (como vLLM)
@@ -603,6 +644,7 @@ fn real_main() -> Result<()> {
             let cmax = cmax_arg(&args, true);
             let mut q = Qwen2::load_opts(&gpu, &model_dir, ecfg, nmax, cmax, false)?;
             q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
+            let sec_info = apply_sectors(&args, &gpu, &mut q)?;
             let dca_on = apply_dca(&args, &mut q, ids.len())?;
             let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
@@ -613,6 +655,9 @@ fn real_main() -> Result<()> {
             let (free2, _) = gpu.mem_info()?;
             let vram_dec = free0.saturating_sub(free2);
             let vram_peak = free0.saturating_sub(free1) + ps.buf_bytes;
+            if let Some(info) = &sec_info {
+                println!("índice jerárquico: {info}");
+            }
             println!("{} tokens · {} agujas · DCA {} · YaRN ×{yarn} · ingesta {:.1} s ({:.0} tok/s) · VRAM decode {:.2} GiB (pico ingesta {:.2}, libre {:.2}/{:.2}) · RAM {}",
                 ids.len(), needles.len(), if dca_on { "sí" } else { "no" }, ps.seconds, ps.tokens as f64 / ps.seconds,
                 gib(vram_dec as f64), gib(vram_peak as f64), gib(free2 as f64), gib(total_vram as f64), ram_report(&q));
@@ -621,6 +666,7 @@ fn real_main() -> Result<()> {
             let sink = q.ecfg.sink;
             let block = q.ecfg.block;
             let probe_spec = arg(&args, "probe");
+            let sector_sim = arg(&args, "sector-sim").is_some();
             let (only_probed, probe_all, probe_fail, probe_idxs): (bool, bool, bool, Vec<usize>) = match &probe_spec {
                 None => (false, false, false, Vec::new()),
                 Some(s) => {
@@ -641,7 +687,7 @@ fn real_main() -> Result<()> {
                     (only, all, fail, idxs)
                 }
             };
-            let targets: Vec<ProbeTarget> = if probe_spec.is_some() {
+            let targets: Vec<ProbeTarget> = if probe_spec.is_some() || sector_sim {
                 needles.iter().enumerate().map(|(ni, nd)| {
                     let p = nd["pos"].as_u64().unwrap_or(0) as usize;
                     let b0 = p.saturating_sub(5).saturating_sub(sink) / block;
@@ -655,6 +701,15 @@ fn real_main() -> Result<()> {
             } else {
                 Vec::new()
             };
+            let sector_bank = if sector_sim {
+                let t_sb = std::time::Instant::now();
+                let bank = q.build_sector_bank(n)?;
+                eprintln!("  [sector-sim] banco jerárquico (64/128/256/512/1024) construido en {:.2} s", t_sb.elapsed().as_secs_f64());
+                Some(bank)
+            } else {
+                None
+            };
+            let mut sector_caps: Vec<NeedleCapture> = Vec::new();
             let (mut ok, mut run_cnt, mut steps, mut tsteps) = (0usize, 0usize, 0usize, 0f64);
             let st0 = q.tier.as_ref().map(|t| t.stats.snapshot()).unwrap_or_default();
             for (ni, (nd, qs)) in needles.iter().zip(&questions).enumerate() {
@@ -674,11 +729,16 @@ fn real_main() -> Result<()> {
                 let first_out = next;
                 let mut got = vec![next];
                 let mut sp = None;
+                let mut cap_tokidx = None;
                 for gi in 0..ngen - 1 {
                     if gi == 0 && explicit_probe {
                         let (tok, rep) = q.step_probe(next, pos, &targets)?;
                         next = tok;
                         sp = Some(rep);
+                    } else if gi == 0 && sector_sim {
+                        let (tok, cap) = q.step_capture_tokidx(next, pos)?;
+                        next = tok;
+                        cap_tokidx = Some(cap);
                     } else {
                         next = q.step(next, pos)?;
                     }
@@ -694,6 +754,16 @@ fn real_main() -> Result<()> {
                 ok += hit as usize;
                 println!("  profundidad {:>5.1} % · esperado {want} · cifras {d:<12} · {}", 100.0 * nd["depth"].as_f64().unwrap_or(0.0),
                     if hit { "RECUPERADA" } else { "fallo" });
+                if let Some(tokidx) = cap_tokidx {
+                    let winning_distractor = if hit {
+                        None
+                    } else {
+                        needles.iter().enumerate()
+                            .find(|&(j, x)| j != ni && d.starts_with(x["value"].as_str().unwrap_or("___")))
+                            .map(|(j, _)| j)
+                    };
+                    sector_caps.push(NeedleCapture { needle_idx: ni, hit, winning_distractor, tokidx });
+                }
                 if probe_fail && !hit && sp.is_none() {
                     q.index_carry_restore(&carry)?;
                     let mut p2 = n;
@@ -709,6 +779,9 @@ fn real_main() -> Result<()> {
                 }
             }
             println!("aciertos {ok}/{run_cnt} · {:.1} tok/s en preguntas y respuestas · {}", steps as f64 / tsteps, tier_report(&q, st0));
+            if let Some(bank) = &sector_bank {
+                bank.evaluate_and_print(&sector_caps, &targets);
+            }
         }
         "bench" => {
             // Velocidad de decode a contexto largo con KV sintético (sin prefill).
@@ -751,6 +824,9 @@ fn real_main() -> Result<()> {
                         q.use_graph = mode == "graph";
                         if name != "densa" {
                             q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, 64, kmax_ix)?);
+                            if mode != "legacy" {
+                                apply_sectors(&args, &gpu, &mut q)?;
+                            }
                         }
                         if mode != "legacy" {
                             apply_dca(&args, &mut q, ctx)?;
