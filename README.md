@@ -30,7 +30,7 @@ crates/
     src/config.rs, plan.rs, weights.rs               configuración, presupuestos por capa y planificador VRAM/RAM
     tests/gpu_kernels.rs                             tests de integración GPU (v4, LSE, DCA, tokidx, K8, sectores, G=4/5, streaming)
   raycull-bench/     micro-benchmarks de hardware (b1..b6 + summary)
-py/                  cuantización int4 (`quantize_q4.py`), destilación del índice (`bigindex.py`), referencias y sondas
+py/                  cuantización int4 (`quantize_q4.py`), destilación (`bigindex.py`), puente HTTP (`raycull_serve.py`), sondas
 scripts/             baterías de evaluación (`bateria_multiaguja.ps1`, KL, diagnóstico)
 results/             informes `.md`, referencias `.json` y logs de ejecución
 ```
@@ -100,3 +100,21 @@ target\release\raycull.exe plan --model=llama31-8b --ctx=1048576 --vram-layers=2
 ```
 
 - **Entrenamiento del índice para `NKV = 8` (`py/bigindex.py`):** `--blocks 0` (por defecto) calcula automáticamente los bloques de capas manteniendo `U = capas_bloque × NKV ≤ 32` (`7B → 4`, `Llama-3.1-8B → 8`, `Qwen2.5-14B → 12`) y propaga `rope_scaling` (`llama3`, `yarn`, `linear`) en la destilación.
+
+## Puente HTTP OpenAI / Ollama (`py/raycull_serve.py`)
+
+Servidor ligero en biblioteca estándar (`http.server` + `tokenizers`) sobre `target/release/raycull` que expone `/v1/models`, `/v1/chat/completions` (JSON y SSE), `/v1/completions`, `/api/tags`, `/api/show`, `/api/chat` y `/api/generate` (formato Ollama NDJSON y JSON) para conectar clientes locales como **DeepSeek Harness** o **OpenCode** sin modificar el motor en Rust:
+
+```powershell
+# Levantar en puerto 8080 (o --port 11434 como reemplazo directo de Ollama)
+python py/raycull_serve.py --model models/qwen25-7b-1m-q4 `
+  --index models/raycull_tokidx_qwen25_7b_1m_d16.safetensors `
+  --ticket-index models/raycull_tokidx_qwen25_7b_1m_d32.safetensors `
+  --sector-size 64 --sector-topk 512 --hot 8192 `
+  --top-blocks 128 --layer-blocks 12-20:256 --k8-layers 14-22 `
+  --port 8080 --verbose
+```
+
+- Acepta además `--vram-layers`, `--ptop-blocks`, `--layer-pblocks`, `--prefill`, `--dca`, `--max-tokens` y `--chat-template` (`auto|chatml|llama3|raw`).
+- Clientes OpenAI (OpenCode / DeepSeek Harness): apuntar `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` (modelo `qwen25-7b-1m-q4`).
+- Clientes Ollama: apuntar `OLLAMA_HOST=http://127.0.0.1:8080` (o usar `--port 11434`).
