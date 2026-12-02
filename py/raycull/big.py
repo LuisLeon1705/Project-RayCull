@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from .qwen import yarn_inv_freq
+from .qwen import llama3_inv_freq, yarn_inv_freq
 
 
 def _dequant(q, s, m, G=128):
@@ -36,8 +36,13 @@ class BigQwen2:
         self.orig_max = cfg["max_position_embeddings"]
         self.layers = []
         if weights == "bf16":
-            idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
+            idx_path = os.path.join(src, "model.safetensors.index.json")
             hs = {}
+            if os.path.exists(idx_path):
+                idx = json.load(open(idx_path))["weight_map"]
+            else:
+                hs["model.safetensors"] = safe_open(os.path.join(src, "model.safetensors"), "pt", device="cpu")
+                idx = {k: "model.safetensors" for k in hs["model.safetensors"].keys()}
 
             def get(n):
                 f = idx[n]
@@ -47,9 +52,10 @@ class BigQwen2:
 
             for i in range(self.L):
                 p = f"model.layers.{i}."
+                has_bias = all(p + f"self_attn.{x}_proj.bias" in idx for x in "qkv")
                 self.layers.append({
                     "qkv": torch.cat([get(p + f"self_attn.{x}_proj.weight") for x in "qkv"]),
-                    "bqkv": torch.cat([get(p + f"self_attn.{x}_proj.bias") for x in "qkv"]),
+                    "bqkv": torch.cat([get(p + f"self_attn.{x}_proj.bias") for x in "qkv"]) if has_bias else None,
                     "o": get(p + "self_attn.o_proj.weight"),
                     "gu": torch.cat([get(p + "mlp.gate_proj.weight"), get(p + "mlp.up_proj.weight")]),
                     "d": get(p + "mlp.down_proj.weight"),
@@ -57,19 +63,21 @@ class BigQwen2:
                 })
             self.embed = get("model.embed_tokens.weight")
             self.norm = get("model.norm.weight").to(device)
-            self.lm = get("lm_head.weight")
+            self.lm = self.embed if cfg.get("tie_word_embeddings", False) else get("lm_head.weight")
         else:
             f = safe_open(os.path.join(q4_dir, "raycull_q4g128.safetensors"), "pt", device="cpu")
+            keys = set(f.keys())
             # int4 en RAM; se descuantizan en la GPU al usarlos
             dq = lambda p: (f.get_tensor(p + ".q"), f.get_tensor(p + ".s"), f.get_tensor(p + ".m"))  # noqa: E731
             for i in range(self.L):
                 p = f"l.{i}."
-                self.layers.append({"qkv": dq(p + "qkv"), "bqkv": f.get_tensor(p + "qkv.b"), "o": dq(p + "o"), "gu": dq(p + "gu"),
+                bqkv = f.get_tensor(p + "qkv.b") if (p + "qkv.b") in keys else None
+                self.layers.append({"qkv": dq(p + "qkv"), "bqkv": bqkv, "o": dq(p + "o"), "gu": dq(p + "gu"),
                                     "d": dq(p + "d"), "ln1": f.get_tensor(p + "ln1"), "ln2": f.get_tensor(p + "ln2")})
             self.embed = f.get_tensor("embed")
             self.norm = f.get_tensor("norm").to(device)
-            self.lm = dq("lm_head")
-        self.set_yarn(1.0)
+            self.lm = self.embed if cfg.get("tie_word_embeddings", False) else dq("lm_head")
+        self.apply_config_rope()
         self.k = self.v = None
         self.dca = None  # (L = chunk_size - local_size, chunk_size, orig) de Dual Chunk Attention
         self.n_total = 0
@@ -79,13 +87,43 @@ class BigQwen2:
         self.dca = (chunk_size - local_size, chunk_size, orig)
 
     def _dev(self, v):
+        if v is None:
+            return None
         if isinstance(v, tuple):
             return _dequant(*(t.to(self.device) for t in v))
         return v.to(self.device)
 
-    def set_yarn(self, factor: float):
-        inv, att = yarn_inv_freq(self.hd, self.theta, factor, self.orig_max)
+    def set_yarn(self, factor: float, orig_max: int | None = None, beta_fast: float = 32.0, beta_slow: float = 1.0):
+        inv, att = yarn_inv_freq(self.hd, self.theta, factor, orig_max or self.orig_max, beta_fast, beta_slow)
         self.inv_freq, self.att = inv.to(self.device), att
+
+    def set_llama3_rope(self, factor: float = 8.0, low_freq_factor: float = 1.0, high_freq_factor: float = 4.0, orig_max: int = 8192):
+        inv, att = llama3_inv_freq(self.hd, self.theta, factor, low_freq_factor, high_freq_factor, orig_max)
+        self.inv_freq, self.att = inv.to(self.device), att
+
+    def apply_config_rope(self):
+        rs = self.cfg.get("rope_scaling") or {}
+        kind = rs.get("rope_type") or rs.get("type")
+        if kind == "llama3":
+            self.set_llama3_rope(
+                float(rs.get("factor", 8.0)),
+                float(rs.get("low_freq_factor", 1.0)),
+                float(rs.get("high_freq_factor", 4.0)),
+                int(rs.get("original_max_position_embeddings", 8192)),
+            )
+        elif kind == "yarn":
+            self.set_yarn(
+                float(rs.get("factor", 1.0)),
+                int(rs.get("original_max_position_embeddings", self.orig_max)),
+                float(rs.get("beta_fast", 32.0)),
+                float(rs.get("beta_slow", 1.0)),
+            )
+        elif kind == "linear":
+            f = max(float(rs.get("factor", 1.0)), 1.0)
+            inv = 1.0 / (f * (self.theta ** (torch.arange(0, self.hd, 2, dtype=torch.float64) / self.hd)))
+            self.inv_freq, self.att = inv.float().to(self.device), 1.0
+        else:
+            self.set_yarn(1.0)
 
     def _rms(self, x, w):
         n = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)).to(torch.bfloat16)
@@ -155,7 +193,10 @@ class BigQwen2:
         for l, w in enumerate(self.layers):
             g = {k: self._dev(v) for k, v in w.items()}
             h = self._rms(x, g["ln1"])
-            qkv = (h @ g["qkv"].T + g["bqkv"]).to(torch.bfloat16)
+            qkv = h @ g["qkv"].T
+            if g["bqkv"] is not None:
+                qkv = qkv + g["bqkv"]
+            qkv = qkv.to(torch.bfloat16)
             q, k, v = qkv.split([nq * hd, nkv * hd, nkv * hd], -1)
             q_pre = q.view(C, nq, hd).transpose(0, 1)
             k_pre = k.view(C, nkv, hd).transpose(0, 1)

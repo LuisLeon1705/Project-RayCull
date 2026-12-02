@@ -289,10 +289,10 @@ impl Qwen2 {
                 (Some(ix), Some(_)) => (ix.qpre.ptr, ix.kpre.ptr),
                 _ => (null, null),
             };
-            let (c_i, z_i) = (1i32, 0i32);
+            let (c_i, z_i, bqkv_p) = (1i32, 0i32, lw.bqkv_ptr());
             unsafe {
                 launch(&self.k.qkv, (1, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
-                    kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
+                    kargs![self.qkv.ptr, bqkv_p, self.inv_freq.ptr, self.att, c_i, z_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            dynp, ring, sink_i, arena, nu, u0, 0i32, dca_l, dca_cs, 1.0f32, u0])?;
             }
             if let (Some(ti_l), Some(t)) = (ti, &self.tier) {

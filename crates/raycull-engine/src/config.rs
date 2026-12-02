@@ -30,6 +30,27 @@ pub struct ModelConfig {
     pub dual_chunk_attention_config: Option<serde_json::Value>,
 }
 
+/// Escalado de frecuencias RoPE declarado en `config.json` (Llama-3, YaRN, lineal).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RopeScaling {
+    None,
+    Linear {
+        factor: f64,
+    },
+    Yarn {
+        factor: f64,
+        orig_max: usize,
+        beta_fast: f64,
+        beta_slow: f64,
+    },
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        orig_max: usize,
+    },
+}
+
 impl ModelConfig {
     pub fn load(dir: &Path) -> Result<Self> {
         let txt = std::fs::read_to_string(dir.join("config.json"))?;
@@ -44,12 +65,68 @@ impl ModelConfig {
         let g = |k: &str| c.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
         Some((g("chunk_size")?, g("local_size")?, g("original_max_position_embeddings").unwrap_or(0)))
     }
+    /// Interpreta `rope_scaling` de Hugging Face (`llama3`, `yarn`, `linear`).
+    pub fn rope_scaling_parsed(&self) -> RopeScaling {
+        let Some(rs) = self.rope_scaling.as_ref() else {
+            return RopeScaling::None;
+        };
+        let kind = rs
+            .get("rope_type")
+            .or_else(|| rs.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let get_f = |k: &str, def: f64| rs.get(k).and_then(|v| v.as_f64()).unwrap_or(def);
+        let get_u = |k: &str, def: usize| rs.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(def);
+        match kind {
+            "llama3" => RopeScaling::Llama3 {
+                factor: get_f("factor", 8.0),
+                low_freq_factor: get_f("low_freq_factor", 1.0),
+                high_freq_factor: get_f("high_freq_factor", 4.0),
+                orig_max: get_u("original_max_position_embeddings", 8192),
+            },
+            "yarn" => RopeScaling::Yarn {
+                factor: get_f("factor", 1.0),
+                orig_max: get_u("original_max_position_embeddings", self.max_position_embeddings),
+                beta_fast: get_f("beta_fast", 32.0),
+                beta_slow: get_f("beta_slow", 1.0),
+            },
+            "linear" => RopeScaling::Linear {
+                factor: get_f("factor", 1.0),
+            },
+            _ => RopeScaling::None,
+        }
+    }
     pub fn group(&self) -> usize {
         self.num_attention_heads / self.num_key_value_heads
     }
     /// Bytes de KV (K+V, fp16) por token y capa.
     pub fn kv_bytes_per_token_layer(&self) -> usize {
         2 * self.num_key_value_heads * self.head_dim() * 2
+    }
+    /// Estimación exacta de pesos en VRAM con cuantización `raycull_q4g128` (0,53125 B/parámetro; `embed` en RAM).
+    pub fn estimated_q4_vram_bytes(&self) -> f64 {
+        let (h, i, l, v, d, nq, nkv) = (
+            self.hidden_size as f64,
+            self.intermediate_size as f64,
+            self.num_hidden_layers as f64,
+            self.vocab_size as f64,
+            self.head_dim() as f64,
+            self.num_attention_heads as f64,
+            self.num_key_value_heads as f64,
+        );
+        let bpp = 68.0 / 128.0; // int4 (0,5 B) + s/m f16 por grupo de 128 (4/128 B)
+        let per_layer_params = h * (nq + 2.0 * nkv) * d + h * nq * d + 3.0 * h * i;
+        let norms = (l * 2.0 + 1.0) * h * 2.0;
+        let lm = if self.tie_word_embeddings { v * h * 2.0 } else { v * h * bpp };
+        l * per_layer_params * bpp + lm + norms
+    }
+    /// Bytes de la tabla de embeddings residentes en RAM normal con pesos int4 (0 si va atada en VRAM).
+    pub fn estimated_embed_ram_bytes(&self) -> f64 {
+        if self.tie_word_embeddings {
+            0.0
+        } else {
+            (self.vocab_size * self.hidden_size * 2) as f64
+        }
     }
     /// Qwen2.5-0.5B (para pruebas sin el fichero).
     pub fn qwen25_05b() -> Self {
@@ -68,6 +145,87 @@ impl ModelConfig {
             rope_scaling: None,
             model_type: "qwen2".into(),
             dual_chunk_attention_config: None,
+        }
+    }
+    /// Qwen2.5-7B-Instruct-1M (28 capas, 28Q/4KV, D=128, G=7, DCA).
+    pub fn qwen25_7b() -> Self {
+        Self {
+            hidden_size: 3584,
+            intermediate_size: 18944,
+            num_hidden_layers: 28,
+            num_attention_heads: 28,
+            num_key_value_heads: 4,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e7,
+            max_position_embeddings: 1_010_000,
+            vocab_size: 152064,
+            tie_word_embeddings: false,
+            head_dim_cfg: Some(128),
+            rope_scaling: None,
+            model_type: "qwen2".into(),
+            dual_chunk_attention_config: Some(serde_json::json!({
+                "chunk_size": 262144,
+                "local_size": 8192,
+                "original_max_position_embeddings": 262144
+            })),
+        }
+    }
+    /// Llama-3.1-8B-Instruct (32 capas, 32Q/8KV, D=128, G=4, sin sesgos QKV, RoPE llama3).
+    pub fn llama31_8b() -> Self {
+        Self {
+            hidden_size: 4096,
+            intermediate_size: 14336,
+            num_hidden_layers: 32,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            rms_norm_eps: 1e-5,
+            rope_theta: 5e5,
+            max_position_embeddings: 131072,
+            vocab_size: 128256,
+            tie_word_embeddings: false,
+            head_dim_cfg: Some(128),
+            rope_scaling: Some(serde_json::json!({
+                "rope_type": "llama3",
+                "factor": 8.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192
+            })),
+            model_type: "llama".into(),
+            dual_chunk_attention_config: None,
+        }
+    }
+    /// Qwen2.5-14B-Instruct-1M (48 capas, 40Q/8KV, D=128, G=5, DCA).
+    pub fn qwen25_14b() -> Self {
+        Self {
+            hidden_size: 5120,
+            intermediate_size: 13824,
+            num_hidden_layers: 48,
+            num_attention_heads: 40,
+            num_key_value_heads: 8,
+            rms_norm_eps: 1e-5,
+            rope_theta: 1e7,
+            max_position_embeddings: 1_010_000,
+            vocab_size: 152064,
+            tie_word_embeddings: false,
+            head_dim_cfg: Some(128),
+            rope_scaling: None,
+            model_type: "qwen2".into(),
+            dual_chunk_attention_config: Some(serde_json::json!({
+                "chunk_size": 262144,
+                "local_size": 8192,
+                "original_max_position_embeddings": 262144
+            })),
+        }
+    }
+    /// Perfil integrado por nombre para `raycull plan` sin checkpoint en disco.
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "qwen25-05b" | "qwen05" | "0.5b" => Some(Self::qwen25_05b()),
+            "qwen25-7b" | "qwen25-7b-1m" | "7b" => Some(Self::qwen25_7b()),
+            "llama31-8b" | "llama-3.1-8b" | "llama3-8b" | "8b" => Some(Self::llama31_8b()),
+            "qwen25-14b" | "qwen25-14b-1m" | "14b" => Some(Self::qwen25_14b()),
+            _ => None,
         }
     }
 }
@@ -136,6 +294,10 @@ pub struct EngineConfig {
     /// Dimensión y bits del índice por token.
     pub index_dim: usize,
     pub index_bits: usize,
+    /// Índice jerárquico por sectores (`0` = plano; p. ej. `64` o `128`), Top-M sectores y dimensión de tickets (`0` = `index_dim`).
+    pub sector_size: usize,
+    pub sector_topk: usize,
+    pub ticket_dim: usize,
     /// Capacidad de la caché caliente en VRAM, en tokens por capa de memoria y flujo.
     pub hot_tokens: usize,
     /// Si false, el KV lejano de las capas de memoria vive entero en VRAM (sin nivel en RAM).
@@ -244,6 +406,9 @@ impl EngineConfig {
             k8_layers: Vec::new(),
             index_dim: 16,
             index_bits: 4,
+            sector_size: 0,
+            sector_topk: 512,
+            ticket_dim: 0,
             hot_tokens: 32 * 1024,
             cold_tier: true,
         }
@@ -332,5 +497,21 @@ mod tests {
         assert_eq!(s.pk_layer(15), 512);
         assert_eq!(s.prefill_kmax_for(16384, 0.05), 514);
         assert_eq!(s.prefill_kmax_for(1024, 0.05), 64);
+    }
+
+    #[test]
+    fn builtin_model_profiles_and_llama3_rope() {
+        let m7 = ModelConfig::by_name("qwen25-7b").unwrap();
+        assert_eq!((m7.num_hidden_layers, m7.num_attention_heads, m7.num_key_value_heads, m7.group(), m7.head_dim()), (28, 28, 4, 7, 128));
+        let m8 = ModelConfig::by_name("llama31-8b").unwrap();
+        assert_eq!((m8.num_hidden_layers, m8.num_attention_heads, m8.num_key_value_heads, m8.group(), m8.head_dim()), (32, 32, 8, 4, 128));
+        assert_eq!(
+            m8.rope_scaling_parsed(),
+            RopeScaling::Llama3 { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, orig_max: 8192 }
+        );
+        let m14 = ModelConfig::by_name("qwen25-14b").unwrap();
+        assert_eq!((m14.num_hidden_layers, m14.num_attention_heads, m14.num_key_value_heads, m14.group(), m14.head_dim()), (48, 40, 8, 5, 128));
+        assert!(m14.estimated_q4_vram_bytes() > m8.estimated_q4_vram_bytes());
+        assert!(m8.estimated_q4_vram_bytes() > m7.estimated_q4_vram_bytes());
     }
 }

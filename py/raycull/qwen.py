@@ -43,6 +43,22 @@ def yarn_inv_freq(dim: int, base: float, factor: float, orig_max: int, beta_fast
     return inv.float(), 0.1 * math.log(factor) + 1.0
 
 
+def llama3_inv_freq(dim: int, base: float, factor: float = 8.0, low_freq_factor: float = 1.0,
+                    high_freq_factor: float = 4.0, orig_max: int = 8192):
+    """inv_freq de Llama-3 (`rope_type='llama3'`, misma fórmula que Hugging Face / model.rs)."""
+    inv = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float64) / dim))
+    low_wl = orig_max / low_freq_factor
+    high_wl = orig_max / high_freq_factor
+    wl = 2.0 * math.pi / inv
+    smooth = (orig_max / wl - low_freq_factor) / (high_freq_factor - low_freq_factor)
+    scaled = torch.where(
+        wl < high_wl,
+        inv,
+        torch.where(wl > low_wl, inv / factor, (1.0 - smooth) * (inv / factor) + smooth * inv),
+    )
+    return scaled.float(), 1.0
+
+
 def rotate_half(x):
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)

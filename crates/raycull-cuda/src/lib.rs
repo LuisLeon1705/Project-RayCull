@@ -17,11 +17,21 @@ pub const TOKIDX_BENCH_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 pub const TOKIDX_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx.cubin"));
 pub const TOKIDX_CUBIN_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_i32.cubin"));
 pub const MODEL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model.cubin"));
-/// Variantes para head_dim 128 (Qwen2.5-7B: 28 cabezas Q, 4 KV).
+/// Variantes para head_dim 128:
+/// - Qwen2.5-7B: 28 cabezas Q, 4 KV (G=7)
+/// - Qwen2.5-14B: 40 cabezas Q, 8 KV (G=5)
+/// - Llama-3.1-8B: 32 cabezas Q, 8 KV (G=4)
 pub const MODEL_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model_d128.cubin"));
 pub const TOKIDX_CUBIN_D128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128.cubin"));
-/// Índice de dimensión 32 para head_dim 128.
 pub const TOKIDX_CUBIN_D128_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128_i32.cubin"));
+
+pub const MODEL_CUBIN_D128_Q40_K8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model_d128_q40_k8.cubin"));
+pub const TOKIDX_CUBIN_D128_Q40_K8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128_q40_k8.cubin"));
+pub const TOKIDX_CUBIN_D128_Q40_K8_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128_q40_k8_i32.cubin"));
+
+pub const MODEL_CUBIN_D128_Q32_K8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model_d128_q32_k8.cubin"));
+pub const TOKIDX_CUBIN_D128_Q32_K8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128_q32_k8.cubin"));
+pub const TOKIDX_CUBIN_D128_Q32_K8_I32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tokidx_d128_q32_k8_i32.cubin"));
 
 /// Cubin del índice para una geometría y una dimensión del índice (16 o 32).
 pub fn tokidx_cubin(head_dim: usize, nq: usize, nkv: usize, didx: usize) -> Result<&'static [u8]> {
@@ -30,6 +40,10 @@ pub fn tokidx_cubin(head_dim: usize, nq: usize, nkv: usize, didx: usize) -> Resu
         (64, 14, 2, 32) => Ok(TOKIDX_CUBIN_I32),
         (128, 28, 4, 16) => Ok(TOKIDX_CUBIN_D128),
         (128, 28, 4, 32) => Ok(TOKIDX_CUBIN_D128_I32),
+        (128, 40, 8, 16) => Ok(TOKIDX_CUBIN_D128_Q40_K8),
+        (128, 40, 8, 32) => Ok(TOKIDX_CUBIN_D128_Q40_K8_I32),
+        (128, 32, 8, 16) => Ok(TOKIDX_CUBIN_D128_Q32_K8),
+        (128, 32, 8, 32) => Ok(TOKIDX_CUBIN_D128_Q32_K8_I32),
         g => Err(format!("índice sin kernels compilados (head_dim, Q, KV, d) = {g:?}; añádelo en build.rs").into()),
     }
 }
@@ -39,6 +53,8 @@ pub fn engine_cubins(head_dim: usize, nq: usize, nkv: usize) -> Result<(&'static
     match (head_dim, nq, nkv) {
         (64, 14, 2) => Ok((MODEL_CUBIN, TOKIDX_CUBIN)),
         (128, 28, 4) => Ok((MODEL_CUBIN_D128, TOKIDX_CUBIN_D128)),
+        (128, 40, 8) => Ok((MODEL_CUBIN_D128_Q40_K8, TOKIDX_CUBIN_D128_Q40_K8)),
+        (128, 32, 8) => Ok((MODEL_CUBIN_D128_Q32_K8, TOKIDX_CUBIN_D128_Q32_K8)),
         g => Err(format!("geometría sin kernels compilados (head_dim, Q, KV) = {g:?}; añádela en build.rs").into()),
     }
 }

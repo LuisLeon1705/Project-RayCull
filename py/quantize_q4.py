@@ -1,9 +1,9 @@
-"""Cuantiza un checkpoint Qwen2 (bf16, safetensors de Hugging Face) al formato raycull-q4g128-v1.
+"""Cuantiza un checkpoint Qwen2 / Llama-3 (bf16, safetensors de Hugging Face) al formato raycull-q4g128-v1.
 
 Cada proyección lineal W [n, k] pasa a int4 asimétrico por grupos de 128 columnas: w ≈ q·s + m, q ∈ [0, 15],
 s y m en fp16 (redondeo al más cercano usando ya s y m redondeados a fp16). QKV y gate|up se fusionan por filas
 (la cuantización es por fila, así que es lo mismo que cuantizarlas por separado). El embedding y las normas
-quedan en bf16; lm_head se cuantiza si no está atado.
+quedan en bf16; lm_head se cuantiza si no está atado; los sesgos QKV son opcionales (Qwen2 sí, Llama-3 no).
 
 Tensores de salida (empaquetado del kernel gemv_q4 / dequant_q4 de model.cu):
   l.{i}.{qkv,o,gu,d}.q  int32 [n, k/8]   (nibble j de la palabra w = columna 8w+j)
@@ -57,8 +57,13 @@ def main():
     src, dst = sys.argv[1], sys.argv[2]
     os.makedirs(dst, exist_ok=True)
     cfg = json.load(open(os.path.join(src, "config.json")))
-    idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
+    idx_path = os.path.join(src, "model.safetensors.index.json")
     handles = {}
+    if os.path.exists(idx_path):
+        idx = json.load(open(idx_path))["weight_map"]
+    else:
+        handles["model.safetensors"] = safe_open(os.path.join(src, "model.safetensors"), "pt", device="cpu")
+        idx = {k: "model.safetensors" for k in handles["model.safetensors"].keys()}
 
     def get(name):
         f = idx[name]
@@ -78,7 +83,7 @@ def main():
     for i in range(cfg["num_hidden_layers"]):
         p = f"model.layers.{i}."
         lin(f"l.{i}.qkv", [p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"])
-        if p + "self_attn.q_proj.bias" in idx:
+        if all(p + f"self_attn.{x}_proj.bias" in idx for x in "qkv"):
             out[f"l.{i}.qkv.b"] = torch.cat([get(p + f"self_attn.{x}_proj.bias") for x in "qkv"]).to(torch.bfloat16)
         lin(f"l.{i}.o", [p + "self_attn.o_proj.weight"])
         lin(f"l.{i}.gu", [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"])
@@ -93,7 +98,7 @@ def main():
     meta = {"format": "raycull-q4g128-v1", "group": str(G), "source": os.path.basename(os.path.normpath(src)),
             "mean_rel_err": f"{sum(errs) / len(errs):.5f}"}
     save_file(out, os.path.join(dst, "raycull_q4g128.safetensors"), metadata=meta)
-    for f in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "LICENSE"]:
+    for f in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json", "merges.txt", "LICENSE"]:
         if os.path.exists(os.path.join(src, f)):
             shutil.copy(os.path.join(src, f), dst)
     size = os.path.getsize(os.path.join(dst, "raycull_q4g128.safetensors")) / 2**30

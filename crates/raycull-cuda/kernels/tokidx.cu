@@ -145,6 +145,7 @@ extern "C" __global__ void fill_i8(int8_t* p, unsigned long long n, unsigned see
 #define NSEG (256 / DIDX)  // segmentos de la segunda capa con 256 hilos
 #define NKVH NKV
 #define GQ (NQ / NKV)
+#define XS_MAX ((GQ > 2 ? GQ : 2) * HD)  // entrada máxima de φ (2·HD) y ψ (GQ·HD)
 #define QB (16 * 64 / HD)  // filas por CTA en tok_query_batch (cabe en 48 KB de shared)
 
 __device__ __forceinline__ float gelu_erf(float a) { return 0.5f * a * (1.f + erff(a * 0.70710678118f)); }
@@ -343,7 +344,7 @@ tok_mlp1(const float* __restrict__ xa, long long xa_g, int na, const float* __re
     const float* W1 = w1 + g * w1_g;
     const float* MU = mu + g * mu_g;
     const float* SD = sd + g * mu_g;
-    __shared__ float xs[GQ * HD];
+    __shared__ float xs[XS_MAX];
     __shared__ float part[8][32];
     for (int i = threadIdx.x; i < IN; i += blockDim.x) {
         const float x = i < na ? xa[g * xa_g + i] : xb[g * xb_g + i - na];

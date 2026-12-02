@@ -29,13 +29,19 @@ fn main() {
     // (núcleo, nombre, definiciones): model y tokidx se compilan para cada geometría de cabeza;
     // tokidx_bench se compila una sola vez para raycull-bench.
     let mut jobs: Vec<(&str, String, Vec<&str>)> = KERNELS.iter().map(|k| (*k, k.to_string(), vec![])).collect();
-    // índice d=32 para D=64 (0.5B)
+    // índice d=32 para D=64 (Qwen2.5-0.5B: Q=14, KV=2, G=7)
     jobs.push(("tokidx", "tokidx_i32".into(), vec!["-DDIDX=32"]));
-    for k in ["model", "tokidx"] {
-        jobs.push((k, format!("{k}_d128"), vec!["-DHD=128", "-DNQ=28", "-DNKV=4"]));
+    // Geometrías D=128: Qwen2.5-7B (28/4, G=7), Qwen2.5-14B (40/8, G=5) y Llama-3.1-8B (32/8, G=4)
+    let geoms_d128: &[(&str, &str, &str)] = &[
+        ("d128", "-DNQ=28", "-DNKV=4"),
+        ("d128_q40_k8", "-DNQ=40", "-DNKV=8"),
+        ("d128_q32_k8", "-DNQ=32", "-DNKV=8"),
+    ];
+    for &(sfx, nq, nkv) in geoms_d128 {
+        jobs.push(("model", format!("model_{sfx}"), vec!["-DHD=128", nq, nkv]));
+        jobs.push(("tokidx", format!("tokidx_{sfx}"), vec!["-DHD=128", nq, nkv]));
+        jobs.push(("tokidx", format!("tokidx_{sfx}_i32"), vec!["-DHD=128", nq, nkv, "-DDIDX=32"]));
     }
-    // índice d=32 para D=128 (7B)
-    jobs.push(("tokidx", "tokidx_d128_i32".into(), vec!["-DHD=128", "-DNQ=28", "-DNKV=4", "-DDIDX=32"]));
     for (k, name, defs) in jobs {
         let src = PathBuf::from("kernels").join(format!("{k}.cu"));
         println!("cargo:rerun-if-changed={}", src.display());

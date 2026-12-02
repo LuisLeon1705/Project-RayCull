@@ -285,29 +285,34 @@ fn memory_layers_for(m: &ModelConfig) -> Vec<usize> {
 }
 
 /// Bytes de pesos en VRAM para `raycull plan`: del fichero en disco (q4 descontando embed en RAM, o bf16)
-/// o estimados desde `config.json`.
-fn weight_bytes_for(m: &ModelConfig, dir: &Path) -> f64 {
+/// o estimados en Q4 g128 desde `config.json` (o bf16 si `--bf16=1`). Devuelve `(vram_pesos, ram_embed)`.
+fn weight_bytes_for(m: &ModelConfig, dir: &Path, force_bf16: bool) -> (f64, f64) {
     let q4p = dir.join(Q4_FILE);
-    if let Ok(md) = std::fs::metadata(&q4p) {
-        let embed_bytes = (m.vocab_size * m.hidden_size * 2) as u64;
-        return md.len().saturating_sub(embed_bytes) as f64;
+    if !force_bf16 {
+        if let Ok(md) = std::fs::metadata(&q4p) {
+            let embed_bytes = m.estimated_embed_ram_bytes();
+            return ((md.len() as f64 - embed_bytes).max(0.0), embed_bytes);
+        }
     }
     if let Ok(md) = std::fs::metadata(dir.join("model.safetensors")) {
-        return md.len() as f64;
+        return (md.len() as f64, 0.0);
     }
-    // estimación en bf16 si no hay fichero único en disco
-    let (h, i, l, v, d, nq, nkv) = (
-        m.hidden_size as f64,
-        m.intermediate_size as f64,
-        m.num_hidden_layers as f64,
-        m.vocab_size as f64,
-        m.head_dim() as f64,
-        m.num_attention_heads as f64,
-        m.num_key_value_heads as f64,
-    );
-    let per_layer = h * (nq + 2.0 * nkv) * d + h * nq * d + 3.0 * h * i;
-    let emb = v * h * if m.tie_word_embeddings { 1.0 } else { 2.0 };
-    (l * per_layer + emb) * 2.0
+    if force_bf16 {
+        let (h, i, l, v, d, nq, nkv) = (
+            m.hidden_size as f64,
+            m.intermediate_size as f64,
+            m.num_hidden_layers as f64,
+            m.vocab_size as f64,
+            m.head_dim() as f64,
+            m.num_attention_heads as f64,
+            m.num_key_value_heads as f64,
+        );
+        let per_layer = h * (nq + 2.0 * nkv) * d + h * nq * d + 3.0 * h * i;
+        let emb = v * h * if m.tie_word_embeddings { 1.0 } else { 2.0 };
+        ((l * per_layer + emb) * 2.0, 0.0)
+    } else {
+        (m.estimated_q4_vram_bytes(), m.estimated_embed_ram_bytes())
+    }
 }
 
 /// Informe de RAM real: pinned (arena + kst + klo opcional + buzón) y, aparte, embedding en RAM normal si aplica.
@@ -355,36 +360,99 @@ fn main() {
 fn real_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("plan");
-    let model_dir = arg(&args, "model").map(PathBuf::from).unwrap_or_else(default_model);
-    let m = ModelConfig::load(&model_dir).unwrap_or_else(|_| ModelConfig::qwen25_05b());
+    let model_arg = arg(&args, "model");
+    let model_dir = model_arg.as_deref().map(PathBuf::from).unwrap_or_else(default_model);
+    let m = model_arg
+        .as_deref()
+        .and_then(ModelConfig::by_name)
+        .or_else(|| ModelConfig::load(&model_dir).ok())
+        .unwrap_or_else(ModelConfig::qwen25_05b);
     let mem_layers = memory_layers_for(&m);
     match cmd {
         "plan" => {
             let flows: usize = arg(&args, "flows").and_then(|v| v.parse().ok()).unwrap_or(1);
             let ctxs: Vec<usize> = match arg(&args, "ctx") {
-                Some(v) => vec![v.parse()?],
-                None => vec![16384, 65536, 131072, 262144, 1048576],
+                Some(v) => v.split(',').map(|x| x.parse()).collect::<std::result::Result<Vec<_>, _>>()?,
+                None => vec![16384, 65536, 262144, 1048576, 2097152],
             };
-            let wbytes = weight_bytes_for(&m, &model_dir);
+            let force_bf16 = arg(&args, "bf16").is_some();
+            let (wbytes, emb_ram) = weight_bytes_for(&m, &model_dir, force_bf16);
             let idx_dim = arg(&args, "index")
                 .and_then(|p| TokIndexGpu::peek_dim(Path::new(&p)).ok())
                 .or_else(|| arg(&args, "index-dim").and_then(|v| v.parse().ok()))
                 .unwrap_or(16);
             let hot_opt: Option<usize> = arg(&args, "hot").and_then(|v| v.parse().ok());
-            println!("Modelo: {} capas, {} cabezas KV × {} dims · pesos VRAM {:.2} GiB · índice d={idx_dim} · {} flujo(s) (tesela v4 + caché int8)",
-                m.num_hidden_layers, m.num_key_value_heads, m.head_dim(), gib(wbytes), flows);
-            println!("{:<15} {:>8} {:>10} {:>10} {:>12} {:>10} {:>9}", "preset", "ctx", "VRAM GiB", "RAM GiB", "lectura/paso", "µs/paso", "tok/s");
+            let sec_sz_opt: usize = arg(&args, "sector-size").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let sec_topk_opt: usize = arg(&args, "sector-topk").and_then(|v| v.parse().ok()).unwrap_or(512);
+            let tk_dim_opt: usize = arg(&args, "ticket-index")
+                .and_then(|p| TokIndexGpu::peek_dim(Path::new(&p)).ok())
+                .or_else(|| arg(&args, "ticket-dim").and_then(|v| v.parse().ok()))
+                .unwrap_or(0);
+            let model_label = model_arg.as_deref().unwrap_or("default");
+            println!(
+                "Modelo ({model_label}): {} capas · {}Q/{}KV (G={}) × {} dims · pesos VRAM {:.2} GiB (+ embed RAM {:.2} GiB) · {} flujo(s)",
+                m.num_hidden_layers, m.num_attention_heads, m.num_key_value_heads, m.group(), m.head_dim(),
+                gib(wbytes), gib(emb_ram), flows
+            );
+            println!("Límites del equipo: VRAM WDDM ≤ 7.40 GiB · RAM útil ≤ 42.00 GiB (aviso pinned > 30.00 GiB)");
+            let fmt_status = |p: &plan::Plan| -> String {
+                let al = p.alerts(emb_ram);
+                if al.is_empty() { "OK".into() } else { al.join(" | ") }
+            };
+            println!(
+                "\n{:<28} {:>8} {:>9} {:>10} {:>10} {:>11} {:>8}  {}",
+                "preset / modo índice", "ctx", "VRAM GiB", "RAM pin", "RAM tot", "lect./paso", "tok/s", "estado (8G VRAM / 48G RAM)"
+            );
             for &ctx in &ctxs {
                 let d = plan::dense_reference(&m, wbytes, ctx, flows);
-                println!("{:<15} {:>8} {:>10.2} {:>10.2} {:>10.0}MB {:>10.0} {:>9.0}", "densa", ctx, gib(d.vram()), gib(d.ram()), d.step_bytes / 1e6, d.step_us, d.tokens_per_s());
-                for p in Preset::ALL {
-                    let mut c = EngineConfig::preset(p, m.num_hidden_layers, &mem_layers);
-                    c.index_dim = idx_dim;
-                    if let Some(h) = hot_opt { c.hot_tokens = h; }
-                    if let Some(k) = arg(&args, "keep") { c.keep = k.parse()?; }
-                    apply_budget(&args, &mut c);
-                    let r = plan::plan(&m, &c, wbytes, ctx, flows);
-                    println!("{:<15} {:>8} {:>10.2} {:>10.2} {:>10.0}MB {:>10.0} {:>9.0}", p.name(), ctx, gib(r.vram()), gib(r.ram()), r.step_bytes / 1e6, r.step_us, r.tokens_per_s());
+                println!(
+                    "{:<28} {:>8} {:>9.2} {:>10.2} {:>10.2} {:>9.0}MB {:>8.1}  {}",
+                    "densa", ctx, gib(d.vram()), gib(d.ram()), gib(d.ram() + emb_ram),
+                    d.step_bytes / 1e6, d.tokens_per_s(), fmt_status(&d)
+                );
+                // Base config común para sparse-all y variantes de índice
+                let mut base = EngineConfig::preset(Preset::SparseAll, m.num_hidden_layers, &mem_layers);
+                if let Some(h) = hot_opt { base.hot_tokens = h; }
+                if let Some(k) = arg(&args, "keep") { base.keep = k.parse()?; }
+                apply_budget(&args, &mut base);
+
+                let mut variants: Vec<(String, EngineConfig)> = Vec::new();
+                if sec_sz_opt > 0 {
+                    let mut custom = base.clone();
+                    custom.index_dim = idx_dim;
+                    custom.sector_size = sec_sz_opt;
+                    custom.sector_topk = sec_topk_opt;
+                    custom.ticket_dim = tk_dim_opt;
+                    variants.push((format!("sparse-all sec {sec_sz_opt}/{sec_topk_opt}"), custom));
+                }
+                let mut f16 = base.clone();
+                f16.index_dim = 16;
+                variants.push(("sparse-all plano d=16".into(), f16));
+
+                let mut f32 = base.clone();
+                f32.index_dim = 32;
+                variants.push(("sparse-all plano d=32".into(), f32));
+
+                let mut s32 = base.clone();
+                s32.index_dim = 32;
+                s32.sector_size = 64;
+                s32.sector_topk = 512;
+                variants.push(("sparse-all puro d=32 64/512".into(), s32));
+
+                let mut hyb = base.clone();
+                hyb.index_dim = 16;
+                hyb.sector_size = 64;
+                hyb.sector_topk = 512;
+                hyb.ticket_dim = 32;
+                variants.push(("sparse-all híbrido 64/512".into(), hyb));
+
+                for (label, cfg_v) in variants {
+                    let r = plan::plan(&m, &cfg_v, wbytes, ctx, flows);
+                    println!(
+                        "{:<28} {:>8} {:>9.2} {:>10.2} {:>10.2} {:>9.0}MB {:>8.1}  {}",
+                        label, ctx, gib(r.vram()), gib(r.ram()), gib(r.ram() + emb_ram),
+                        r.step_bytes / 1e6, r.tokens_per_s(), fmt_status(&r)
+                    );
                 }
             }
             println!("\nValidación de presets (capas de memoria por defecto: {mem_layers:?}):");
@@ -594,10 +662,20 @@ fn real_main() -> Result<()> {
                 }
             }
             let dca_on = apply_dca(&args, &mut q, ids.len())?;
-            // con Dual Chunk Attention las posiciones de RoPE no pasan de chunk_size: sin YaRN (como vLLM)
-            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
-            q.set_yarn(yarn)?;
+            // Con DCA sin YaRN; si el modelo trae rope_scaling propio (p. ej. llama3) y cabe en su contexto nativo, se conserva.
+            let yarn = if let Some(y) = arg(&args, "yarn").and_then(|v| v.parse::<f64>().ok()) {
+                q.set_yarn(y)?;
+                y
+            } else if dca_on {
+                q.set_yarn(1.0)?;
+                1.0
+            } else if !matches!(q.cfg.rope_scaling_parsed(), raycull_engine::config::RopeScaling::None) && ids.len() <= m.max_position_embeddings {
+                1.0
+            } else {
+                let y = yarn_for(ids.len(), m.max_position_embeddings);
+                q.set_yarn(y)?;
+                y
+            };
             if tiered {
                 q.enable_tier(&gpu, tier_cfg(&args), None)?;
             }
@@ -646,9 +724,19 @@ fn real_main() -> Result<()> {
             q.index = Some(TokIndexGpu::load_kmax(&gpu, &index_path(&args), nmax, cmax, kmax_ix)?);
             let sec_info = apply_sectors(&args, &gpu, &mut q)?;
             let dca_on = apply_dca(&args, &mut q, ids.len())?;
-            let yarn: f64 = arg(&args, "yarn").and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| if dca_on { 1.0 } else { yarn_for(ids.len(), m.max_position_embeddings) });
-            q.set_yarn(yarn)?;
+            let yarn = if let Some(y) = arg(&args, "yarn").and_then(|v| v.parse::<f64>().ok()) {
+                q.set_yarn(y)?;
+                y
+            } else if dca_on {
+                q.set_yarn(1.0)?;
+                1.0
+            } else if !matches!(q.cfg.rope_scaling_parsed(), raycull_engine::config::RopeScaling::None) && ids.len() <= m.max_position_embeddings {
+                1.0
+            } else {
+                let y = yarn_for(ids.len(), m.max_position_embeddings);
+                q.set_yarn(y)?;
+                y
+            };
             q.enable_tier(&gpu, tier_cfg(&args), None)?;
             let (free1, _) = gpu.mem_info()?;
             let (_, ps) = q.prefill_with(&gpu, &ids, pmode, pkeep)?;

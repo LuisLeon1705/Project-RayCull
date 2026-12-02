@@ -10,6 +10,8 @@
 //!  5. Precisión selectiva de `K` (`--k8-layers`): `kgroup_put(klo4)` → `attend_block_klo`, `tier_promote(bf16)` y `gather_tiles(klo4)`.
 //!  6. Índice jerárquico por sectores (`bbox [lo, hi]` int8): construcción, fusión por trozos, actualización
 //!     incremental, cota superior `2× __dp4a`, equivalencia plena y búsqueda selectiva en 2 etapas.
+//!  7. Geometrías generalizadas `G=4` (Llama-3.1-8B: 32Q/8KV) y `G=5` (Qwen2.5-14B: 40Q/8KV): Tesela v4, `K8`,
+//!     `qkv_rope` sin sesgos QKV (`bias = nullptr`) y sectores híbridos (`tickets d=32 → blks d=16`).
 use half::{bf16, f16};
 use raycull_cuda::*;
 use raycull_engine::tier::{attend_block, attend_block_klo, klo_bytes, kst_bytes, tile_bytes, tq_unrotate, PState, KGRP, TQ_LEVELS};
@@ -100,8 +102,7 @@ fn attend_f64(q: &[f64], keys: &[Vec<f64>], vals: &[Vec<f64>]) -> (Vec<f64>, f64
 // 1. Tesela v4 GPU↔CPU (D=64 y D=128): tier_migrate + kgroup_put → attend_block y tier_promote → decode
 // =================================================================================================
 
-fn check_tesela_v4<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()> {
-    const G: usize = 7;
+fn check_tesela_v4<const D: usize, const G: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()> {
     assert_eq!(nq, nkv * G);
     let (model_cubin, _) = engine_cubins(D, nq, nkv)?;
     let m = gpu.module(model_cubin)?;
@@ -195,7 +196,7 @@ fn check_tesela_v4<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<(
                 qg[j][c] = q_all[(hv * G + j) * D + c] * sc;
             }
         }
-        let mut st = PState::<D>::new();
+        let mut st = PState::<D, G>::new();
         for blk in 0..8usize {
             let ab = sink / 16 + blk;
             let tp = unsafe { arena.ptr.add((ab * nu + hv) * tile) };
@@ -337,8 +338,8 @@ fn check_tesela_v4<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<(
 fn gpu_tesela_v4_roundtrip_and_promote_decode() -> Result<()> {
     let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = Gpu::new(0)?;
-    check_tesela_v4::<64>(&gpu, 14, 2)?;
-    check_tesela_v4::<128>(&gpu, 28, 4)?;
+    check_tesela_v4::<64, 7>(&gpu, 14, 2)?;
+    check_tesela_v4::<128, 7>(&gpu, 28, 4)?;
     Ok(())
 }
 
@@ -985,8 +986,8 @@ fn gpu_tokidx_d16_and_d32_scoring_and_topk() -> Result<()> {
 //    attn_decode_blk y gather_tiles(klo) → attn_prefill_tc(klostg) frente a referencia escalar f64
 // =================================================================================================
 
-fn check_k8_layer<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()> {
-    const G: usize = 7;
+fn check_k8_layer<const D: usize, const G: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()> {
+    assert_eq!(nq, nkv * G);
     let (model_cubin, _) = engine_cubins(D, nq, nkv)?;
     let m = gpu.module(model_cubin)?;
     let f_mig = m.func("tier_migrate")?;
@@ -1083,7 +1084,7 @@ fn check_k8_layer<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()
         for j in 0..G {
             for c in 0..D { qg[j][c] = q_all[(hv * G + j) * D + c] * sc; }
         }
-        let mut st = PState::<D>::new();
+        let mut st = PState::<D, G>::new();
         for blk in 0..8usize {
             let ab = sink / 16 + blk;
             let tp = unsafe { arena.ptr.add((ab * nu + hv) * tile) };
@@ -1262,8 +1263,8 @@ fn check_k8_layer<const D: usize>(gpu: &Gpu, nq: usize, nkv: usize) -> Result<()
 fn gpu_k8_arena_and_hot_bf16_roundtrip() -> Result<()> {
     let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = Gpu::new(0)?;
-    check_k8_layer::<64>(&gpu, 14, 2)?;
-    check_k8_layer::<128>(&gpu, 28, 4)?;
+    check_k8_layer::<64, 7>(&gpu, 14, 2)?;
+    check_k8_layer::<128, 7>(&gpu, 28, 4)?;
     Ok(())
 }
 
@@ -1577,5 +1578,221 @@ fn gpu_sector_tickets_bbox_two_stage() -> Result<()> {
     check_sector_bbox(&gpu, 128, 28, 4, 16, 64)?;
     check_sector_bbox(&gpu, 128, 28, 4, 32, 64)?;
     check_sector_bbox(&gpu, 128, 28, 4, 32, 128)?;
+    Ok(())
+}
+
+// =================================================================================================
+// 7. Geometrías generalizadas G=4 (Llama-3.1-8B: 32Q/8KV) y G=5 (Qwen2.5-14B: 40Q/8KV):
+//    Tesela v4 + K8 + qkv_rope sin sesgos QKV (en posición ~2M) + sectores híbridos d=32→d=16
+// =================================================================================================
+
+fn check_hybrid_sectors_d32_to_d16(gpu: &Gpu, d: usize, nq: usize, nkv: usize, sec_size: usize) -> Result<()> {
+    let m32 = gpu.module(tokidx_cubin(d, nq, nkv, 32)?)?;
+    let m16 = gpu.module(tokidx_cubin(d, nq, nkv, 16)?)?;
+    let f_build32 = m32.func("tok_build_sectors_bbox")?;
+    let f_sec_sc32 = m32.func("tok_sector_scores_bbox")?;
+    let f_sec_top32 = m32.func("radix_topk_sec")?;
+    let f_blk_sec16 = m16.func("tok_scores_i4_sectors")?;
+    let f_top_sec16 = m16.func("radix_topk_sectors")?;
+    let f_flat_sc16 = m16.func("tok_scores_i4_ld")?;
+    let s = Stream::new()?;
+
+    let (sink, bps) = (64usize, sec_size / 16);
+    let (nb, nmax) = (35usize, 768usize);
+    let nfar = nb * 16;
+    let nsecmax = ((nmax - sink) / 16).div_ceil(bps);
+    let nsec = nb.div_ceil(bps);
+    let mut rng = Rng::new(404 + nq as u32 + nkv as u32 * 17);
+
+    let gen_codes = |di: usize, r: &mut Rng| -> (Vec<u8>, Vec<f16>, Vec<f32>) {
+        let cb = di / 2;
+        let mut codes = vec![0u8; nkv * nmax * cb];
+        let mut scales = vec![f16::ZERO; nkv * nmax];
+        for g in 0..nkv {
+            for t in 0..nmax {
+                scales[g * nmax + t] = f16::from_f32(0.05 + 0.15 * r.sym().abs());
+                for dim in 0..di {
+                    let q = ((r.next() % 15) as i32) - 7;
+                    let bi = (g * nmax + t) * cb + (dim / 2);
+                    let nib = (q & 0xF) as u8;
+                    if dim & 1 == 0 {
+                        codes[bi] = (codes[bi] & 0xF0) | nib;
+                    } else {
+                        codes[bi] = (codes[bi] & 0x0F) | (nib << 4);
+                    }
+                }
+            }
+        }
+        let z: Vec<f32> = (0..nkv * di).map(|_| r.sym() * 1.4).collect();
+        (codes, scales, z)
+    };
+    let (c32_h, s32_h, z32_h) = gen_codes(32, &mut rng);
+    let (c16_h, s16_h, z16_h) = gen_codes(16, &mut rng);
+
+    let c32_d = gpu.alloc(c32_h.len())?;
+    let s32_d = gpu.alloc(s32_h.len() * 2)?;
+    let z32_d = gpu.alloc(z32_h.len() * 4)?;
+    let c16_d = gpu.alloc(c16_h.len())?;
+    let s16_d = gpu.alloc(s16_h.len() * 2)?;
+    let z16_d = gpu.alloc(z16_h.len() * 4)?;
+    htod(c32_d.ptr, &c32_h)?;
+    htod(s32_d.ptr, &s32_h)?;
+    htod(z32_d.ptr, &z32_h)?;
+    htod(c16_d.ptr, &c16_h)?;
+    htod(s16_d.ptr, &s16_h)?;
+    htod(z16_d.ptr, &z16_h)?;
+
+    let sec_lo = gpu.alloc(nkv * nsecmax * 32)?;
+    let sec_hi = gpu.alloc(nkv * nsecmax * 32)?;
+    let sec_sc = gpu.alloc(nkv * nsecmax * 4)?;
+    memset_async(sec_sc.ptr, 0, sec_sc.bytes, &s)?;
+
+    let sec_topk = 4usize;
+    let kmax = 12usize;
+    let k_req = 10usize;
+    let ncand = sec_topk * bps;
+    let dyn_val = StepDyn {
+        pos: (sink + nfar + 16) as i32,
+        pruned: 1,
+        local0: (sink + nfar) as i32,
+        nfar: nfar as i32,
+        nb: nb as i32,
+        k: k_req as i32,
+        qscale: 1.0,
+        ..Default::default()
+    };
+    let dyn_d = gpu.alloc(std::mem::size_of::<StepDyn>())?;
+    htod(dyn_d.ptr, std::slice::from_ref(&dyn_val))?;
+
+    let sec_scores = gpu.alloc(nkv * nsecmax * 4)?;
+    let sec_sel = gpu.alloc(nkv * sec_topk * 4)?;
+    let sec_thr = gpu.alloc(nkv * 4)?;
+    let bs_cand = gpu.alloc(nkv * ncand * 4)?;
+    let cand_blk = gpu.alloc(nkv * ncand * 4)?;
+    let sel_out = gpu.alloc(nkv * kmax * 4)?;
+    let thr_out = gpu.alloc(nkv * 4)?;
+    let bs_flat16 = gpu.alloc(nkv * nb * 4)?;
+
+    unsafe {
+        // Etapa 1 (cubin d=32): construye tickets bbox y elige Top-M sectores
+        launch(&f_build32, (nsec as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![c32_d.at(sink * 16), s32_d.at(sink * 2), nmax as i64, 0i32, nfar as i32, 0i32,
+                   sec_size as i32, nsecmax as i32, sec_lo.ptr, sec_hi.ptr, sec_sc.ptr, 0i32])?;
+        launch(&f_sec_sc32, (nsecmax.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![sec_lo.ptr, sec_hi.ptr, sec_sc.ptr, z32_d.ptr, nsecmax as i32, bps as i32, sec_scores.ptr, dyn_d.ptr])?;
+        launch(&f_sec_top32, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![sec_scores.ptr, dyn_d.ptr, bps as i32, sec_topk as i32, sec_sel.ptr, sec_thr.ptr, sec_topk as i32])?;
+        // Etapa 2 (cubin d=16): puntúa y selecciona bloques d=16 solo dentro de los Top-M sectores elegidos por d=32
+        let (c16_0, s16_0) = (c16_d.at(sink * 8), s16_d.at(sink * 2));
+        launch(&f_blk_sec16, (ncand.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![c16_0, s16_0, z16_d.ptr, nmax as i64, sec_sel.ptr, sec_topk as i32, bps as i32, sec_topk as i32,
+                   bs_cand.ptr, cand_blk.ptr, ncand as i32, dyn_d.ptr])?;
+        launch(&f_top_sec16, (nkv as u32, 1, 1), (1024, 1, 1), 0, &s,
+            kargs![bs_cand.ptr, cand_blk.ptr, ncand as i32, bps as i32, sec_topk as i32, sec_topk as i32,
+                   dyn_d.ptr, sel_out.ptr, thr_out.ptr, kmax as i32, 0i32])?;
+        // Referencia plana d=16 para comprobar el Top-K exacto dentro de los sectores elegidos
+        launch(&f_flat_sc16, (nb.div_ceil(256) as u32, nkv as u32, 1), (256, 1, 1), 0, &s,
+            kargs![c16_0, s16_0, z16_d.ptr, 0i32, nmax as i64, bs_flat16.ptr, dyn_d.ptr])?;
+    }
+    s.sync()?;
+
+    let mut sec_sel_h = vec![0i32; nkv * sec_topk];
+    let mut sel_h = vec![0i32; nkv * kmax];
+    let mut flat16_h = vec![0f32; nkv * nb];
+    dtoh(&mut sec_sel_h, sec_sel.ptr)?;
+    dtoh(&mut sel_h, sel_out.ptr)?;
+    dtoh(&mut flat16_h, bs_flat16.ptr)?;
+    for g in 0..nkv {
+        let chosen: Vec<usize> = sec_sel_h[g * sec_topk..(g + 1) * sec_topk].iter().map(|&x| x as usize).collect();
+        let mut cands: Vec<(f32, usize)> = Vec::new();
+        for &sec in &chosen {
+            assert!(sec < nsec);
+            for off in 0..bps {
+                let blk = sec * bps + off;
+                if blk < nb {
+                    cands.push((flat16_h[g * nb + blk], blk));
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut want: Vec<usize> = cands[..k_req].iter().map(|x| x.1).collect();
+        want.sort_unstable();
+        let mut got: Vec<usize> = sel_h[g * kmax..g * kmax + k_req].iter().map(|&x| x as usize).collect();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got, want, "híbrido d=32→d=16 (NQ={nq}, NKV={nkv}) g={g}: divergencia en Top-K");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requiere GPU CUDA"]
+fn gpu_generalized_g4_g5_v4_k8_hybrid_sectors() -> Result<()> {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new(0)?;
+    // 7A) Llama-3.1-8B (D=128, NQ=32, NKV=8, G=4): Tesela v4 + K8 + sectores híbridos
+    check_tesela_v4::<128, 4>(&gpu, 32, 8)?;
+    check_k8_layer::<128, 4>(&gpu, 32, 8)?;
+    check_hybrid_sectors_d32_to_d16(&gpu, 128, 32, 8, 64)?;
+
+    // 7B) Qwen2.5-14B (D=128, NQ=40, NKV=8, G=5): Tesela v4 + K8 + sectores híbridos
+    check_tesela_v4::<128, 5>(&gpu, 40, 8)?;
+    check_k8_layer::<128, 5>(&gpu, 40, 8)?;
+    check_hybrid_sectors_d32_to_d16(&gpu, 128, 40, 8, 64)?;
+
+    // 7C) qkv_rope sin sesgos QKV (bias = nullptr, estilo Llama-3) con RoPE llama3 en posición ~2M (2,097,000)
+    const D: usize = 128;
+    const NQ: usize = 32;
+    const NKV: usize = 8;
+    let m = gpu.module(MODEL_CUBIN_D128_Q32_K8)?;
+    let f_qkv = m.func("qkv_rope")?;
+    let s = Stream::new()?;
+    let (sink, ring) = (64usize, 4096usize);
+    let ld = sink + ring;
+    let pos_2m = 2_097_000usize;
+    let inv_freq: Vec<f32> = (0..D / 2)
+        .map(|i| {
+            let f = 1.0 / 500_000f64.powf((2 * i) as f64 / D as f64);
+            let wl = 2.0 * std::f64::consts::PI / f;
+            let (low_wl, high_wl) = (8192.0 / 1.0, 8192.0 / 4.0);
+            let sc = if wl < high_wl {
+                f
+            } else if wl > low_wl {
+                f / 8.0
+            } else {
+                let sm = (8192.0 / wl - 1.0) / 3.0;
+                (1.0 - sm) * (f / 8.0) + sm * f
+            };
+            sc as f32
+        })
+        .collect();
+    let mut rng = Rng::new(2097152);
+    let qkv_cols = (NQ + 2 * NKV) * D;
+    let qkv_h: Vec<f32> = (0..qkv_cols).map(|_| rng.sym() * 0.7).collect();
+    let qkv_d = gpu.alloc(qkv_h.len() * 4)?;
+    let inv_d = gpu.alloc(inv_freq.len() * 4)?;
+    let qrot_d = gpu.alloc(NQ * D * 4)?;
+    let ck_d = gpu.alloc(NKV * ld * D * 2)?;
+    let cv_d = gpu.alloc(NKV * ld * D * 2)?;
+    htod(qkv_d.ptr, &qkv_h)?;
+    htod(inv_d.ptr, &inv_freq)?;
+    let z = 0i32;
+    unsafe {
+        launch(&f_qkv, (1, (NQ + 2 * NKV) as u32, 1), (D as u32, 1, 1), 0, &s,
+            kargs![qkv_d.ptr, 0u64, inv_d.ptr, 1.0f32, 1i32, pos_2m as i32, ld as i32, qrot_d.ptr,
+                   ck_d.ptr, cv_d.ptr, 0u64, 0u64, 0u64, ring as i32, sink as i32, 0u64, z, z, z, z, z, 1.0f32, z])?;
+    }
+    s.sync()?;
+    let mut qrot_gpu = vec![0f32; NQ * D];
+    dtoh(&mut qrot_gpu, qrot_d.ptr)?;
+    let mut max_err = 0f64;
+    for h in 0..NQ {
+        let raw: Vec<f64> = (0..D).map(|i| bf16::from_f32(qkv_h[h * D + i]).to_f32() as f64).collect();
+        let ref_q = rope_cpu(&raw, &inv_freq, pos_2m);
+        for i in 0..D {
+            max_err = max_err.max((qrot_gpu[h * D + i] as f64 - ref_q[i]).abs());
+        }
+    }
+    assert!(max_err < 1e-4, "qkv_rope sin sesgo a pos={pos_2m}: error={max_err:.6}");
     Ok(())
 }

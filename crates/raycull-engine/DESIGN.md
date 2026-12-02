@@ -7,13 +7,17 @@ RTX 3070 de 8 GB de VRAM y 48 GB de RAM bajo Windows WDDM. Cada decisión remite
 
 | modelo | geometría (capas · Q/KV · head_dim) | pesos | KV por token (bf16) | estado |
 |---|---|---|---|---|
-| Qwen2.5-0.5B | 24 · 14/2 · 64 | bf16 (0,99 GB en VRAM) | 12 KB | completo (E2–E5, prefill tensor cores, dos niveles) |
-| Qwen2.5-7B-Instruct-1M | 28 · 28/4 · 128 | int4 g128 propio (3,75 GB en VRAM; embedding 1,01 GiB en RAM normal) | 57 KB | 1M tokens de texto real en dos niveles + DCA (`results/engine_1m.md`, `results/tesela_v4.md`) |
+| Qwen2.5-0.5B | 24 · 14/2 (G=7) · 64 | bf16 (0,99 GB en VRAM) | 12 KB | completo (E2–E5, prefill tensor cores, dos niveles) |
+| Qwen2.5-7B-Instruct-1M | 28 · 28/4 (G=7) · 128 | int4 g128 (3,50 GiB VRAM; embed 1,02 GiB RAM) | 57 KB | 1M multi-aguja (`22/32`, `52,5 tok/s`) y **2M en vivo** (`36,0 tok/s`, `26,69 GiB` pinned) |
+| Llama-3.1-8B | 32 · 32/8 (G=4) · 128 | int4 g128 (~3,71 GiB VRAM; embed 0,98 GiB RAM) | 128 KB | cubins `model/tokidx_d128_q32_k8`, sin sesgos QKV, RoPE `llama3`, validado en GPU |
+| Qwen2.5-14B-1M | 48 · 40/8 (G=5) · 128 | int4 g128 (~6,92 GiB VRAM; embed 1,45 GiB RAM) | 192 KB | cubins `model/tokidx_d128_q40_k8`, DCA, validado en GPU |
 
 - **Compilación por geometría:** `crates/raycull-cuda/build.rs` compila `model.cu` y `tokidx.cu` por geometría
-  (`-DHD -DNQ -DNKV`, más `-DDIDX=16|32` para el índice); los kernels exclusivos del benchmark B6 viven aparte en
-  `tokidx_bench.cu`. El resto de dimensiones sale de `config.json`. Ambos modelos tienen `G = 7` (el núcleo AVX2 de
-  `tier.rs` asume `G = 7`).
+  (`-DHD -DNQ -DNKV`, más `-DDIDX=16|32` para el índice: `0.5B`, `7B`, `8B G=4` y `14B G=5`); los kernels exclusivos del
+  benchmark B6 viven aparte en `tokidx_bench.cu`. El núcleo AVX2 de `tier.rs` despacha genéricamente `G ∈ {4,5,6,7,8}` y
+  utiliza desplazamientos de 64 bits comprobados (`arena_tile_offset`, `kst_group_offset`, `klo_tile_offset`) para contextos
+  ≥ 2M tokens (`> 4 GiB`). `qkv_rope` admite `bias = nullptr` y `model.rs` aplica automáticamente `rope_scaling` (`llama3`,
+  `yarn`, `linear`) desde `config.json`.
 - **Pesos int4 (`py/quantize_q4.py`):** asimétrico por grupos de 128, RTN (`raycull_q4g128.safetensors`). En decode
   usa `gemv_q4`; en prefill descuantiza por franjas (`DEQ_MAX = 136M` elementos, 259 MiB en 7B) + cuBLAS bf16.
   Coste medido: +0,061 nats/token (perplejidad ×1,063).
@@ -140,7 +144,8 @@ ev_join (side → stream principal) antes de step_finish                        
    atención dentro del propio modelo 7B cuantizado, no al recall del índice (`d=32` las sitúa en el top `0,08 %`).
 2. **WDDM y techo de VRAM (8 GB):** el paginado del driver degrada bruscamente el prefill al acercarse a ~7,0 GiB;
    vigilar el ritmo de ingesta además de `mem_get_info`.
-3. **Geometría `G = 7`:** `tier.rs` y `model.rs` asumen `G = 7` (Qwen2.5-0.5B y 7B); soportar Llama-3/Mistral (`G=4`)
-   o Qwen-14B (`G=5`) requiere parametrizar `G` como genérico en `tier.rs` y añadir sus cubins en `build.rs`.
+3. **Geometrías compiladas (`G ∈ {4,5,6,7,8}`):** `tier.rs` ya es genérico en `G` y `build.rs` compila cubins para
+   `0.5B (14/2)`, `7B (28/4)`, `Llama-3.1-8B (32/8)` y `Qwen2.5-14B (40/8)`; nuevas geometrías (p. ej. `Qwen2.5-3B 16/2`)
+   solo requieren añadir una entrada en `build.rs` y `lib.rs`.
 4. **YaRN > 32K (modelos sin DCA):** en modelos sin DCA el factor YaRN debe calcularse desde la longitud del prompt
    (p. ej. 256K → ×8 en 0.5B; ×16 degrada incluso a PyTorch denso).

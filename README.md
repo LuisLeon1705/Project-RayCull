@@ -3,9 +3,10 @@
 Motor de inferencia LLM de contexto largo (**1M+ tokens**) en **Rust + CUDA (`sm_86`) + AVX2**, optimizado para una
 RTX 3070 de 8 GB de VRAM y 48 GB de RAM sobre Windows WDDM.
 
-Soporta **Qwen2.5-0.5B** (bf16) y **Qwen2.5-7B-Instruct-1M** (int4 g128 propio) con atención dispersa guiada por un
-índice por token (`d=16` o `d=32` int4), **Dual Chunk Attention**, prefill con tensor cores (`mma.sync` bf16→f32) y
-caché KV en dos niveles:
+Soporta **Qwen2.5-0.5B** (bf16), **Qwen2.5-7B-Instruct-1M** (int4 g128) y arquitecturas generalizadas con `G ∈ {4,5,6,7,8}`
+(**Llama-3.1-8B** `G=4` sin sesgos QKV + RoPE `llama3`, **Qwen2.5-14B-1M** `G=5`) hasta **2M tokens (`2,097,152`)** con
+atención dispersa guiada por índice por token (`d=16` o `d=32` int4, plano o jerárquico por sectores `bbox` híbrido),
+**Dual Chunk Attention**, prefill con tensor cores (`mma.sync` bf16→f32) y caché KV en dos niveles:
 - **Nivel 1 (VRAM):** anillo local bf16 + caché caliente CLOCK en **int8 rotada** (Walsh-Hadamard).
 - **Nivel 2 (RAM pinned, zero-copy):** arena **tesela v4** (`K` int4 asimétrico por canal en grupos de 64 + `V` rotada
   a 3 bits Lloyd-Max, **122 B/token/unidad** ≈ 13,34 GiB pinned a 1M en el 7B), atendido en paralelo por un pool AVX2

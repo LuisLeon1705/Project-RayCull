@@ -41,6 +41,34 @@ pub const fn bytes_per_token(d: usize) -> usize {
     tile_bytes(d) / 16 + kst_bytes(d) / KGRP
 }
 
+/// Desplazamiento en bytes de la tesela `(bloque absoluto ab, unidad u)` dentro del arena (aritmética de 64 bits
+/// segura para contextos ≥ 2M tokens donde el arena supera los 4 GiB).
+#[inline]
+pub fn arena_tile_offset(ab: usize, nu: usize, u: usize, d: usize) -> usize {
+    ab.checked_mul(nu)
+        .and_then(|x| x.checked_add(u))
+        .and_then(|x| x.checked_mul(tile_bytes(d)))
+        .expect("desbordamiento en arena_tile_offset")
+}
+
+/// Desplazamiento en bytes de las estadísticas de K `(grupo absoluto grp, unidad u)` dentro de `kst`.
+#[inline]
+pub fn kst_group_offset(grp: usize, nu: usize, u: usize, d: usize) -> usize {
+    grp.checked_mul(nu)
+        .and_then(|x| x.checked_add(u))
+        .and_then(|x| x.checked_mul(kst_bytes(d)))
+        .expect("desbordamiento en kst_group_offset")
+}
+
+/// Desplazamiento en bytes de la extensión `klo4` `(bloque absoluto ab, unidad K8 u_k8)` dentro de `arena_klo`.
+#[inline]
+pub fn klo_tile_offset(ab: usize, nu_k8: usize, u_k8: usize, d: usize) -> usize {
+    ab.checked_mul(nu_k8)
+        .and_then(|x| x.checked_add(u_k8))
+        .and_then(|x| x.checked_mul(klo_bytes(d)))
+        .expect("desbordamiento en klo_tile_offset")
+}
+
 /// Niveles de Lloyd-Max para N(0,1) (código 0..7).
 pub const TQ_LEVELS: [f32; 8] = [-2.1520, -1.3440, -0.7560, -0.2451, 0.2451, 0.7560, 1.3440, 2.1520];
 
@@ -95,8 +123,8 @@ pub fn tq_unrotate(u: usize, y: &mut [f32]) {
 }
 /// Cabecera del pedido (floats) antes de q.
 pub const REQ_HDR: usize = 16;
-/// Consultas por cabeza KV (los kernels de atención asumen G = 7).
-const G: usize = 7;
+/// Grupos `G = NQ / NKV` soportados por los núcleos AVX2 del nivel en RAM.
+pub const SUPPORTED_G: [usize; 5] = [4, 5, 6, 7, 8];
 
 #[derive(Clone, Debug)]
 pub struct TierCfg {
@@ -146,6 +174,7 @@ pub struct Tier {
     pub d: usize,
     pub nq: usize,
     pub nkv: usize,
+    pub g: usize,
     /// Bytes por tesela.
     pub tile: usize,
     /// Floats del parcial al principio de la respuesta (NQ·(2+D), alineado); la lista de promociones va detrás.
@@ -202,8 +231,10 @@ impl Tier {
     #[allow(clippy::too_many_arguments)]
     pub fn new(gpu: &Gpu, nt: usize, dm: Dims, sink: usize, nmax: usize, kmax: usize, cfg: TierCfg, dca_l: usize, k8_flags: &[bool]) -> Result<Self> {
         let nqv = if dca_l > 0 { 3 } else { 1 };
-        let (d, nq, nkv) = (dm.d, dm.nq, dm.nkv);
-        assert_eq!(dm.g, G);
+        let (d, nq, nkv, g) = (dm.d, dm.nq, dm.nkv, dm.g);
+        if !SUPPORTED_G.contains(&g) || nq != nkv * g {
+            return Err(format!("nivel en RAM: G = {g} (NQ={nq}, NKV={nkv}) no soportado; soportados: {SUPPORTED_G:?}").into());
+        }
         let tile = tile_bytes(d);
         let klo_tile = klo_bytes(d);
         let slots = cfg.hot_tokens.div_ceil(16);
@@ -229,16 +260,25 @@ impl Tier {
         let resp_part = (nq * (2 + d)).next_multiple_of(64);
         let req_stride = ((REQ_HDR + nqv * nq * d + nkv * kmax) * 4).next_multiple_of(256);
         let resp_stride = ((resp_part + 4 + 4 * nkv * cfg.promote_max) * 4).next_multiple_of(256);
-        let arena_bytes = nblk_abs * nu * tile;
+        let arena_bytes = nblk_abs
+            .checked_mul(nu)
+            .and_then(|x| x.checked_mul(tile))
+            .ok_or("desbordamiento al calcular bytes del arena")?;
         let arena = gpu
             .alloc_host(arena_bytes, HOST_PORTABLE | HOST_MAPPED)
             .map_err(|e| format!("arena en RAM de {:.2} GiB: {e}", arena_bytes as f64 / (1u64 << 30) as f64))?;
-        let kst_bytes_all = (nblk_abs.div_ceil(KGRP / 16) + 1) * nu * kst_bytes(d);
+        let kst_bytes_all = (nblk_abs.div_ceil(KGRP / 16) + 1)
+            .checked_mul(nu)
+            .and_then(|x| x.checked_mul(kst_bytes(d)))
+            .ok_or("desbordamiento al calcular bytes de kst")?;
         let kst = gpu
             .alloc_host(kst_bytes_all, HOST_PORTABLE | HOST_MAPPED)
             .map_err(|e| format!("estadísticas de K en RAM de {:.2} GiB: {e}", kst_bytes_all as f64 / (1u64 << 30) as f64))?;
         let arena_klo = if nk8 > 0 {
-            let klo_all = nblk_abs * nu_k8 * klo_tile;
+            let klo_all = nblk_abs
+                .checked_mul(nu_k8)
+                .and_then(|x| x.checked_mul(klo_tile))
+                .ok_or("desbordamiento al calcular bytes de arena_klo")?;
             Some(gpu.alloc_host(klo_all, HOST_PORTABLE | HOST_MAPPED)
                 .map_err(|e| format!("extensión K8 en RAM de {:.2} GiB: {e}", klo_all as f64 / (1u64 << 30) as f64))?)
         } else {
@@ -274,6 +314,7 @@ impl Tier {
             d,
             nq,
             nkv,
+            g,
             tile,
             resp_part,
             nqv,
@@ -409,6 +450,7 @@ impl Tier {
             d: self.d,
             nq: self.nq,
             nkv: self.nkv,
+            g: self.g,
             tile: self.tile,
             resp_part: self.resp_part,
             nqv: self.nqv,
@@ -444,10 +486,18 @@ impl Tier {
         }
         let handle = std::thread::Builder::new()
             .name("raycull-tier".into())
-            .spawn(move || match ctx.d {
-                64 => ctx.run::<64>(),
-                128 => ctx.run::<128>(),
-                d => panic!("nivel en RAM sin núcleo AVX2 para head_dim {d}"),
+            .spawn(move || match (ctx.d, ctx.g) {
+                (64, 4) => ctx.run::<64, 4>(),
+                (64, 5) => ctx.run::<64, 5>(),
+                (64, 6) => ctx.run::<64, 6>(),
+                (64, 7) => ctx.run::<64, 7>(),
+                (64, 8) => ctx.run::<64, 8>(),
+                (128, 4) => ctx.run::<128, 4>(),
+                (128, 5) => ctx.run::<128, 5>(),
+                (128, 6) => ctx.run::<128, 6>(),
+                (128, 7) => ctx.run::<128, 7>(),
+                (128, 8) => ctx.run::<128, 8>(),
+                (d, g) => panic!("nivel en RAM sin núcleo AVX2 para (head_dim={d}, G={g})"),
             })
             .expect("hilo del nivel en RAM");
         self.worker = Some(Worker { stop, handle: Some(handle) });
@@ -477,6 +527,7 @@ struct WorkerCtx {
     d: usize,
     nq: usize,
     nkv: usize,
+    g: usize,
     tile: usize,
     resp_part: usize,
     nqv: usize,
@@ -503,22 +554,22 @@ struct WorkerCtx {
     stop: Arc<AtomicBool>,
 }
 
-/// Estado online-softmax de las 7 consultas de una cabeza KV (sin normalizar).
+/// Estado online-softmax de las `G` consultas de una cabeza KV (sin normalizar).
 #[repr(C, align(32))]
 #[derive(Clone)]
-pub struct PState<const D: usize> {
+pub struct PState<const D: usize, const G: usize = 7> {
     pub acc: [[f32; D]; G],
     pub m: [f32; G],
     pub l: [f32; G],
 }
 
-impl<const D: usize> PState<D> {
+impl<const D: usize, const G: usize> PState<D, G> {
     pub fn new() -> Self {
         Self { acc: [[0.0; D]; G], m: [-1e30; G], l: [0.0; G] }
     }
 }
 
-impl<const D: usize> Default for PState<D> {
+impl<const D: usize, const G: usize> Default for PState<D, G> {
     fn default() -> Self {
         Self::new()
     }
@@ -553,7 +604,7 @@ impl WorkerCtx {
         }
     }
 
-    fn run<const D: usize>(self) {
+    fn run<const D: usize, const G: usize>(self) {
         // hilo principal en el núcleo físico 0, coordinador en el 1, trabajadores en núcleos físicos 2.. y luego SMT
         let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
         crate::pool::pin_current_thread(2.min(avail.saturating_sub(1)));
@@ -575,7 +626,7 @@ impl WorkerCtx {
         }
         let mut pool = Pool::new(&cpus);
         let mut hot: Vec<HotCache> = (0..self.nu).map(|_| HotCache::new(self.slots, self.nbmax)).collect();
-        let mut states: Vec<Vec<PState<D>>> = vec![vec![PState::new(); self.nkv]; pool.n];
+        let mut states: Vec<Vec<PState<D, G>>> = vec![vec![PState::new(); self.nkv]; pool.n];
         let mut items: Vec<(u8, u32)> = Vec::new();
         let mut plans: Vec<StepPlan> = (0..self.nkv).map(|_| StepPlan::default()).collect();
         let mut q: Vec<Vec<[[f32; D]; G]>> = vec![vec![[[0f32; D]; G]; self.nkv]; self.nqv];
@@ -592,7 +643,7 @@ impl WorkerCtx {
                 }
                 fence(Ordering::Acquire);
                 let t0 = Instant::now();
-                self.layer::<D>(ti, &mut hot, &mut pool, &mut states, &mut items, &mut plans, &mut q);
+                self.layer::<D, G>(ti, &mut hot, &mut pool, &mut states, &mut items, &mut plans, &mut q);
                 fence(Ordering::Release);
                 unsafe { std::ptr::write_volatile(flags.add(ti * 32 + 16), seq) };
                 self.stats.cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -602,8 +653,8 @@ impl WorkerCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer<const D: usize>(&self, ti: usize, hot: &mut [HotCache], pool: &mut Pool, states: &mut [Vec<PState<D>>],
-                             items: &mut Vec<(u8, u32)>, plans: &mut [StepPlan], q: &mut [Vec<[[f32; D]; G]>]) {
+    fn layer<const D: usize, const G: usize>(&self, ti: usize, hot: &mut [HotCache], pool: &mut Pool, states: &mut [Vec<PState<D, G>>],
+                                             items: &mut Vec<(u8, u32)>, plans: &mut [StepPlan], q: &mut [Vec<[[f32; D]; G]>]) {
         let (nq, nkv, tile) = (self.nq, self.nkv, self.tile);
         let tp = Instant::now();
         let reqf = (self.req + ti * self.req_stride) as *const f32;
@@ -830,7 +881,7 @@ unsafe fn decode_row<const D: usize>(p: *const u8, scale: f32, out: *mut f32) {
     }
 }
 
-/// Actualiza el estado de las 7 consultas `q` con un bloque de 16 tokens del arena (tesela v4). `q` debe venir
+/// Actualiza el estado de las `G` consultas `q` con un bloque de 16 tokens del arena (tesela v4). `q` debe venir
 /// escalada por 1/√D (sin rotar: K está sin rotar); el acumulador queda en el espacio rotado de V (se des-rota una
 /// vez al final con `tq_unrotate`). Con K int4 por canal, q·k = Σ_c (q_c·esc_c)·código_c + q·mín.
 ///
@@ -838,7 +889,7 @@ unsafe fn decode_row<const D: usize>(p: *const u8, scale: f32, out: *mut f32) {
 /// `tile` debe apuntar a una tesela válida de `tile_bytes(D)` bytes y `kst` a las estadísticas de su grupo
 /// (`kst_bytes(D)` bytes); requiere AVX2 + FMA + F16C. D múltiplo de 8, ≤ 128.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, kst: *const u8, st: &mut PState<D>) {
+pub unsafe fn attend_block<const D: usize, const G: usize>(q: &[[f32; D]; G], tile: *const u8, kst: *const u8, st: &mut PState<D, G>) {
     attend_block_klo(q, tile, kst, std::ptr::null(), st);
 }
 
@@ -847,7 +898,7 @@ pub unsafe fn attend_block<const D: usize>(q: &[[f32; D]; G], tile: *const u8, k
 /// # Safety
 /// Mismos requisitos que `attend_block`; si `klo` no es nulo, debe apuntar a `klo_bytes(D)` bytes válidos.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn attend_block_klo<const D: usize>(q: &[[f32; D]; G], tile: *const u8, kst: *const u8, klo: *const u8, st: &mut PState<D>) {
+pub unsafe fn attend_block_klo<const D: usize, const G: usize>(q: &[[f32; D]; G], tile: *const u8, kst: *const u8, klo: *const u8, st: &mut PState<D, G>) {
     let (kb4, qb3) = (D / 2, 3 * D / 8);
     let v = tile.add(16 * kb4);
     // escalas de V y estadísticas de K, f16 → f32
@@ -983,7 +1034,7 @@ mod tests {
         rec
     }
 
-    fn check<const D: usize>() {
+    fn check<const D: usize, const G: usize>() {
         let tile = tile_bytes(D);
         let qb3 = 3 * D / 8;
         let u = 5;
@@ -1035,7 +1086,7 @@ mod tests {
                 *v = r() * 0.5 * (64.0 / D as f32).sqrt();
             }
         }
-        let mut stt = PState::<D>::new();
+        let mut stt = PState::<D, G>::new();
         for t in 0..nblk {
             unsafe { attend_block(&q, tiles[t * tile..].as_ptr(), st.as_ptr(), &mut stt) };
         }
@@ -1057,8 +1108,35 @@ mod tests {
 
     #[test]
     fn avx2_block_matches_scalar() {
-        check::<64>();
-        check::<128>();
+        check::<64, 7>();
+        check::<128, 4>();
+        check::<128, 5>();
+        check::<128, 6>();
+        check::<128, 7>();
+        check::<128, 8>();
+    }
+
+    #[test]
+    fn addressing_2m_exceeds_4gib_without_overflow() {
+        // 2M tokens (2,097,152) en Qwen2.5-7B (112 unidades), Llama-3.1-8B (256) y Qwen2.5-14B (384)
+        let n_2m = 2_097_152usize;
+        let last_ab = n_2m / 16 - 1; // 131,071
+        let last_grp = n_2m / KGRP - 1; // 32,767
+        for nu in [112usize, 256, 384] {
+            let off_tile = arena_tile_offset(last_ab, nu, nu - 1, 128);
+            let expected_tile = ((last_ab as u128) * (nu as u128) + (nu as u128 - 1)) * (tile_bytes(128) as u128);
+            assert_eq!(off_tile as u128, expected_tile);
+            assert!(off_tile > (u32::MAX as usize), "el desplazamiento 2M debe superar 4 GiB");
+
+            let off_kst = kst_group_offset(last_grp, nu, nu - 1, 128);
+            let expected_kst = ((last_grp as u128) * (nu as u128) + (nu as u128 - 1)) * (kst_bytes(128) as u128);
+            assert_eq!(off_kst as u128, expected_kst);
+        }
+        // Extensión K8 en 9 capas de 8 KV (nu_k8 = 72) a 2M supera también 4 GiB
+        let off_klo = klo_tile_offset(last_ab, 72, 71, 128);
+        let expected_klo = ((last_ab as u128) * 72 + 71) * (klo_bytes(128) as u128);
+        assert_eq!(off_klo as u128, expected_klo);
+        assert!(off_klo > (u32::MAX as usize));
     }
 
     #[test]
@@ -1080,6 +1158,7 @@ mod tests {
         // Verifica WorkerCtx::layer con threads = 1 y 2 < nkv = 4 en 2 capas consecutivas:
         // ninguna cabeza KV queda sin planificar ni reutiliza planes obsoletos de la capa previa.
         const D: usize = 128;
+        const G: usize = 7;
         let (nt, nkv, nq) = (2usize, 4usize, 4 * G);
         let nu = nt * nkv;
         let tile = tile_bytes(D);
@@ -1172,7 +1251,7 @@ mod tests {
 
         for nth in [1usize, 2usize] {
             let ctx = WorkerCtx {
-                nt, nu, d: D, nq, nkv, tile, resp_part, nqv, dca_l: 0, sink, sinkb, slots, nbmax, kmax, promote_max,
+                nt, nu, d: D, nq, nkv, g: G, tile, resp_part, nqv, dca_l: 0, sink, sinkb, slots, nbmax, kmax, promote_max,
                 threads: nth,
                 arena: arena.as_ptr() as usize,
                 kst: kst.as_ptr() as usize,
@@ -1190,13 +1269,13 @@ mod tests {
             let cpus: Vec<usize> = (0..nth).collect();
             let mut pool = Pool::new(&cpus);
             let mut hot: Vec<HotCache> = (0..nu).map(|_| HotCache::new(slots, nbmax)).collect();
-            let mut states: Vec<Vec<PState<D>>> = vec![vec![PState::new(); nkv]; pool.n];
+            let mut states: Vec<Vec<PState<D, G>>> = vec![vec![PState::new(); nkv]; pool.n];
             let mut items: Vec<(u8, u32)> = Vec::new();
             let mut plans: Vec<StepPlan> = (0..nkv).map(|_| StepPlan::default()).collect();
             let mut qbuf = vec![vec![[[0f32; D]; G]; nkv]; nqv];
 
             for ti in 0..nt {
-                ctx.layer::<D>(ti, &mut hot, &mut pool, &mut states, &mut items, &mut plans, &mut qbuf);
+                ctx.layer::<D, G>(ti, &mut hot, &mut pool, &mut states, &mut items, &mut plans, &mut qbuf);
                 // Todas las cabezas KV (incluidas g >= nth) deben haberse planificado con la selección de esta capa
                 for g in 0..nkv {
                     let got_all: Vec<u32> = plans[g].fetch.iter().map(|x| x.0).chain(plans[g].cpu.iter().copied()).collect();

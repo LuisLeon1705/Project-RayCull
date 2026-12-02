@@ -38,7 +38,7 @@ impl Weights {
     }
 }
 
-/// Nombres de tensores que espera el forward de Qwen2 (para validar el fichero antes de ejecutar).
+/// Nombres de tensores obligatorios que espera el forward (Qwen2/Llama-3; los sesgos QKV son opcionales).
 pub fn qwen2_expected(n_layers: usize, tied: bool) -> Vec<String> {
     let mut v = vec!["model.embed_tokens.weight".to_string(), "model.norm.weight".to_string()];
     if !tied {
@@ -50,11 +50,8 @@ pub fn qwen2_expected(n_layers: usize, tied: bool) -> Vec<String> {
             "input_layernorm.weight",
             "post_attention_layernorm.weight",
             "self_attn.q_proj.weight",
-            "self_attn.q_proj.bias",
             "self_attn.k_proj.weight",
-            "self_attn.k_proj.bias",
             "self_attn.v_proj.weight",
-            "self_attn.v_proj.bias",
             "self_attn.o_proj.weight",
             "mlp.gate_proj.weight",
             "mlp.up_proj.weight",

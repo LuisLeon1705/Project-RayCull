@@ -188,7 +188,8 @@ extern "C" __global__ void qkv_rope(const float* __restrict__ qkv, const bf16* _
     const int r = blockIdx.x, h = blockIdx.y, i = threadIdx.x;  // h: 0..13 q, 14..15 k, 16..17 v
     if (dyn) start = dyn->pos;
     const int col = h * D + i;
-    const float x = __bfloat162float(__float2bfloat16(qkv[(size_t)r * (NQ + 2 * NKV) * D + col] + __bfloat162float(bias[col])));
+    const float bval = bias ? __bfloat162float(bias[col]) : 0.f;
+    const float x = __bfloat162float(__float2bfloat16(qkv[(size_t)r * (NQ + 2 * NKV) * D + col] + bval));
     const int pos = start + r;
     const int slot = ring > 0 ? ring_slot(pos, sink, ring) : pos;
     if (h >= NQ + NKV) {  // V
@@ -549,7 +550,7 @@ tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const in
     // kl > 0: presupuesto propio de la capa (acotado a nb y kmax); 0 = el global dyn->K
     const int K = dyn->pruned ? (kl > 0 ? min(kl, min(dyn->nb, kmax)) : dyn->K) : 0;
     int* reqi = reinterpret_cast<int*>(req);
-    int* hblk = hlist + NKV * kmax;
+    int* hblk = hlist + (size_t)NKV * kmax;
     for (int i = threadIdx.x; i < nqv * NQ * D; i += blockDim.x) req[16 + i] = q_rot[i];
     __shared__ int cnt[NKV];
     if (threadIdx.x < NKV) cnt[threadIdx.x] = 0;
@@ -561,8 +562,8 @@ tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const in
             const int i = base + threadIdx.x;
             int s = -1, b = 0;
             if (i < K) {
-                b = sel[g * kmax + i];
-                reqi[16 + nqv * NQ * D + g * kmax + i] = b;
+                b = sel[(size_t)g * kmax + i];
+                reqi[16 + (size_t)nqv * NQ * D + (size_t)g * kmax + i] = b;
                 s = blk2slot[(size_t)g * nbmax + b];
             }
             const unsigned bal = __ballot_sync(0xffffffffu, s >= 0);
@@ -570,8 +571,8 @@ tier_post(const int* __restrict__ sel, const StepDyn* __restrict__ dyn, const in
             if (lane == 0 && bal) o = atomicAdd(&cnt[g], __popc(bal));
             o = __shfl_sync(0xffffffffu, o, 0);
             if (s >= 0) {
-                hlist[g * kmax + o + __popc(bal & lt)] = s;
-                hblk[g * kmax + o + __popc(bal & lt)] = b;
+                hlist[(size_t)g * kmax + o + __popc(bal & lt)] = s;
+                hblk[(size_t)g * kmax + o + __popc(bal & lt)] = b;
             }
         }
     }
@@ -597,7 +598,7 @@ extern "C" __global__ void attn_reduce_tier(const float* __restrict__ pm, const 
         int good = *(volatile int*)err == 0;
         const long long t0 = clock64();
         while (good && *flag != seq) {
-            if (clock64() - t0 > (1LL << 30)) { good = 0; atomicExch(err, 1); }
+            if (clock64() - t0 > (1LL << 31)) { good = 0; atomicExch(err, 1); }
             __nanosleep(256);
         }
         ok = good;

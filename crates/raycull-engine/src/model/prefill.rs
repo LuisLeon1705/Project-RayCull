@@ -14,7 +14,7 @@
 //! - Dual Chunk Attention (si está activa): cada región (mismo trozo / anterior / anteriores) se atiende con su
 //!   variante de q, en llamadas que acumulan el mismo estado.
 use super::*;
-use crate::tier::{klo_bytes, kst_bytes, tile_bytes, KGRP, RING};
+use crate::tier::{arena_tile_offset, klo_bytes, klo_tile_offset, kst_bytes, kst_group_offset, tile_bytes, KGRP, RING};
 
 /// Bloques lejanos por segmento en el prefill denso con dos niveles (64K tokens; RAYCULL_SEG lo cambia en pruebas).
 fn seg_blocks() -> usize {
@@ -251,16 +251,16 @@ impl Qwen2 {
         let sinkb = self.ecfg.sink / 16;
         unsafe {
             let (nkv, tile) = (t.nkv, t.tile);
-            let src = t.arena.ptr.add(((sinkb + b0) * t.nu + ti * nkv) * tile);
+            let src = t.arena.ptr.add(arena_tile_offset(sinkb + b0, t.nu, ti * nkv, t.d));
             memcpy2d_htod_async(pf.seg[buf].ptr, nkv * tile, src, t.nu * tile, nkv * tile, nb, &pf.copy)?;
             // estadísticas de K de los grupos que tocan el segmento (desde el grupo de su primer bloque)
             let kst = kst_bytes(t.d);
             let (g0, g1) = ((sinkb + b0) / 4, (sinkb + b0 + nb - 1) / 4);
-            let ksrc = t.kst.ptr.add((g0 * t.nu + ti * nkv) * kst);
+            let ksrc = t.kst.ptr.add(kst_group_offset(g0, t.nu, ti * nkv, t.d));
             memcpy2d_htod_async(pf.kseg[buf].ptr, nkv * kst, ksrc, t.nu * kst, nkv * kst, g1 - g0 + 1, &pf.copy)?;
             if let (Some(k8i), Some(aklo)) = (t.k8_slot[ti], &t.arena_klo) {
                 let klob = t.klo_tile;
-                let lsrc = aklo.ptr.add(((sinkb + b0) * t.nu_k8 + k8i * nkv) * klob);
+                let lsrc = aklo.ptr.add(klo_tile_offset(sinkb + b0, t.nu_k8, k8i * nkv, t.d));
                 memcpy2d_htod_async(pf.kloseg[buf].ptr, nkv * klob, lsrc, t.nu_k8 * klob, nkv * klob, nb, &pf.copy)?;
             }
         }
@@ -357,9 +357,10 @@ impl Qwen2 {
                 (Some(ix), Some(_)) => (if sel_layer { ix.qpre.ptr } else { null }, ix.kpre.ptr),
                 _ => (null, null),
             };
+            let bqkv_p = lw.bqkv_ptr();
             unsafe {
                 launch(&self.k.qkv, (c as u32, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
-                    kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
+                    kargs![self.qkv.ptr, bqkv_p, self.inv_freq.ptr, self.att, c_i, start_i, ld_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            null, ring, sink_i, arena, nu, u0, start_i, dca_l, dca_cs, qtemp, sgn_i])?;
             }
             if let (Some(ti), Some(t)) = (ti, &self.tier) {
@@ -380,14 +381,14 @@ impl Qwen2 {
                 }
                 let blocks = c.div_ceil(16);
                 unsafe {
-                    let dst = t.arena.ptr.add(((start / 16) * t.nu + ti * nkv) * tile);
+                    let dst = t.arena.ptr.add(arena_tile_offset(start / 16, t.nu, ti * nkv, d));
                     memcpy2d_dtoh_async(dst, t.nu * tile, arena, nkv * tile, nkv * tile, blocks, s)?;
                     if ng > 0 {
-                        let kdst = t.kst.ptr.add(((start / KGRP) * t.nu + ti * nkv) * kst);
+                        let kdst = t.kst.ptr.add(kst_group_offset(start / KGRP, t.nu, ti * nkv, d));
                         memcpy2d_dtoh_async(kdst, t.nu * kst, kt_buf, nkv * kst, nkv * kst, ng, s)?;
                         if let (Some(k8i), Some(aklo)) = (t.k8_slot[ti], &t.arena_klo) {
                             let klob = t.klo_tile;
-                            let ldst = aklo.ptr.add(((start / 16) * t.nu_k8 + k8i * nkv) * klob);
+                            let ldst = aklo.ptr.add(klo_tile_offset(start / 16, t.nu_k8, k8i * nkv, d));
                             memcpy2d_dtoh_async(ldst, t.nu_k8 * klob, klo_buf, nkv * klob, nkv * klob, ng * (KGRP / 16), s)?;
                         }
                     }

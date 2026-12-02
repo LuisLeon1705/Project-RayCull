@@ -104,12 +104,20 @@ impl LinW {
 
 pub struct LayerW {
     pub wqkv: LinW,
-    pub bqkv: DevBuf,
+    /// Sesgo QKV fusionado (`None` en arquitecturas sin sesgo como Llama-3 o Gemma).
+    pub bqkv: Option<DevBuf>,
     pub wo: LinW,
     pub wgu: LinW,
     pub wd: LinW,
     pub ln1: DevBuf,
     pub ln2: DevBuf,
+}
+
+impl LayerW {
+    #[inline]
+    pub fn bqkv_ptr(&self) -> u64 {
+        self.bqkv.as_ref().map(|b| b.ptr).unwrap_or(0)
+    }
 }
 
 /// Tabla de embeddings: en VRAM, o en RAM normal (no bloqueada: la memoria bloqueada se reserva para el arena);
@@ -595,8 +603,12 @@ impl Qwen2 {
     pub fn load_opts(gpu: &Gpu, dir: &Path, ecfg: EngineConfig, nmax: usize, cmax: usize, alloc_cache: bool) -> Result<Self> {
         let cfg = ModelConfig::load(dir)?;
         let dm = Dims::of(&cfg);
-        if dm.g != 7 {
-            return Err(format!("los kernels de atención asumen G = 7 cabezas Q por cabeza KV (el modelo tiene {})", dm.g).into());
+        if !crate::tier::SUPPORTED_G.contains(&dm.g) || dm.nq != dm.nkv * dm.g {
+            return Err(format!(
+                "los kernels soportan G ∈ {:?} (el modelo tiene NQ={}, NKV={}, G={})",
+                crate::tier::SUPPORTED_G, dm.nq, dm.nkv, dm.g
+            )
+            .into());
         }
         let (model_cubin, _) = engine_cubins(dm.d, dm.nq, dm.nkv)?;
         let q4 = dir.join(Q4_FILE).exists();
@@ -608,8 +620,8 @@ impl Qwen2 {
             if q4 {
                 let p = format!("l.{l}.");
                 let bqkv = match st.tensor(&format!("{p}qkv.b")) {
-                    Ok(t) => upload(gpu, t.data())?,
-                    Err(_) => upload(gpu, &vec![0u8; dm.qkv() * 2])?,
+                    Ok(t) => Some(upload(gpu, t.data())?),
+                    Err(_) => None,
                 };
                 layers.push(LayerW {
                     wqkv: load_q4(gpu, &st, &format!("{p}qkv"))?,
@@ -631,8 +643,8 @@ impl Qwen2 {
                 };
                 let bf = |data: Vec<u8>, n: usize, k: usize| -> Result<LinW> { Ok(LinW { lin: Lin::Bf16(upload(gpu, &data)?), n, k }) };
                 let bqkv = match cat(&["self_attn.q_proj.bias", "self_attn.k_proj.bias", "self_attn.v_proj.bias"]) {
-                    Ok(b) => upload(gpu, &b)?,
-                    Err(_) => upload(gpu, &vec![0u8; dm.qkv() * 2])?,
+                    Ok(b) => Some(upload(gpu, &b)?),
+                    Err(_) => None,
                 };
                 layers.push(LayerW {
                     wqkv: bf(cat(&["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"])?, dm.qkv(), dm.h)?,
@@ -702,7 +714,8 @@ impl Qwen2 {
         let ws = gpu.alloc(32 << 20)?;
         blas.set_workspace(&ws)?;
         let (h, nq, nkv, d, i_sz, v, nl) = (dm.h, dm.nq, dm.nkv, dm.d, dm.i, dm.v, dm.nl);
-        let kv_bytes = nl * nkv * nmax * d * 2;
+        let kv_bytes = if alloc_cache { nl * nkv * nmax * d * 2 } else { 0 };
+        let toks_bytes = if alloc_cache { nkv * nmax * 4 } else { 2 * nkv * (nmax / 16).max(4096) * 4 };
         let max_splits = 128;
         let io = |b: usize| -> Result<HostBuf> {
             let mut h = gpu.alloc_host(b, HOST_PORTABLE | HOST_MAPPED)?;
@@ -747,7 +760,7 @@ impl Qwen2 {
             pl: gpu.alloc(nq * max_splits * 4)?,
             pacc: gpu.alloc(nq * max_splits * d * 4)?,
             lse: gpu.alloc(nq * 4)?,
-            toks: gpu.alloc(nkv * nmax * 4)?,
+            toks: gpu.alloc(toks_bytes)?,
             ntok: gpu.alloc(4)?,
             max_splits,
             cfg,
@@ -771,7 +784,7 @@ impl Qwen2 {
             index: None,
         };
         let mut me = s;
-        me.set_yarn(1.0)?;
+        me.apply_config_rope()?;
         Ok(me)
     }
 
@@ -899,14 +912,18 @@ impl Qwen2 {
 
     /// RoPE con YaRN (factor 1 = sin escalar). Misma fórmula que transformers / py/raycull/qwen.py.
     pub fn set_yarn(&mut self, factor: f64) -> Result<()> {
-        let (dim, base, orig) = (self.dims.d, self.cfg.rope_theta, self.cfg.max_position_embeddings as f64);
+        self.set_yarn_opts(factor, self.cfg.max_position_embeddings, 32.0, 1.0)
+    }
+
+    pub fn set_yarn_opts(&mut self, factor: f64, orig_max: usize, beta_fast: f64, beta_slow: f64) -> Result<()> {
+        let (dim, base, orig) = (self.dims.d, self.cfg.rope_theta, orig_max as f64);
         let pos_freqs: Vec<f64> = (0..dim / 2).map(|i| base.powf((2 * i) as f64 / dim as f64)).collect();
         let (inv, att): (Vec<f32>, f64) = if factor <= 1.0 {
             (pos_freqs.iter().map(|p| (1.0 / p) as f32).collect(), 1.0)
         } else {
             let corr = |n_rot: f64| (dim as f64 * (orig / (n_rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln());
-            let low = corr(32.0).floor().max(0.0);
-            let mut high = corr(1.0).ceil().min(dim as f64 - 1.0);
+            let low = corr(beta_fast).floor().max(0.0);
+            let mut high = corr(beta_slow).ceil().min(dim as f64 - 1.0);
             if low == high {
                 high += 0.001;
             }
@@ -924,6 +941,55 @@ impl Qwen2 {
         self.att = att as f32;
         self.graph = None; // `att` va como argumento escalar de los kernels capturados
         htod(self.inv_freq.ptr, &inv)
+    }
+
+    /// RoPE estilo Llama-3 (`rope_type = "llama3"`): conserva altas frecuencias, escala bajas por `factor`
+    /// e interpola suavemente entre `orig_max / high_freq_factor` y `orig_max / low_freq_factor`.
+    pub fn set_llama3_rope(&mut self, factor: f64, low_freq_factor: f64, high_freq_factor: f64, orig_max: usize) -> Result<()> {
+        let (dim, base) = (self.dims.d, self.cfg.rope_theta);
+        let low_wavelen = orig_max as f64 / low_freq_factor;
+        let high_wavelen = orig_max as f64 / high_freq_factor;
+        let inv: Vec<f32> = (0..dim / 2)
+            .map(|i| {
+                let f = 1.0 / base.powf((2 * i) as f64 / dim as f64);
+                let wavelen = 2.0 * std::f64::consts::PI / f;
+                let scaled = if wavelen < high_wavelen {
+                    f
+                } else if wavelen > low_wavelen {
+                    f / factor
+                } else {
+                    let smooth = (orig_max as f64 / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                    (1.0 - smooth) * (f / factor) + smooth * f
+                };
+                scaled as f32
+            })
+            .collect();
+        self.att = 1.0;
+        self.graph = None;
+        htod(self.inv_freq.ptr, &inv)
+    }
+
+    /// Aplica el escalado RoPE declarado en `config.json` (`llama3`, `yarn`, `linear` o sin escalar).
+    pub fn apply_config_rope(&mut self) -> Result<()> {
+        match self.cfg.rope_scaling_parsed() {
+            crate::config::RopeScaling::None => self.set_yarn(1.0),
+            crate::config::RopeScaling::Linear { factor } => {
+                let (dim, base) = (self.dims.d, self.cfg.rope_theta);
+                let f = factor.max(1.0);
+                let inv: Vec<f32> = (0..dim / 2)
+                    .map(|i| (1.0 / (f * base.powf((2 * i) as f64 / dim as f64))) as f32)
+                    .collect();
+                self.att = 1.0;
+                self.graph = None;
+                htod(self.inv_freq.ptr, &inv)
+            }
+            crate::config::RopeScaling::Yarn { factor, orig_max, beta_fast, beta_slow } => {
+                self.set_yarn_opts(factor, orig_max, beta_fast, beta_slow)
+            }
+            crate::config::RopeScaling::Llama3 { factor, low_freq_factor, high_freq_factor, orig_max } => {
+                self.set_llama3_rope(factor, low_freq_factor, high_freq_factor, orig_max)
+            }
+        }
     }
 
     fn layer_cache(&self, l: usize) -> (u64, u64) {
@@ -969,9 +1035,10 @@ impl Qwen2 {
                 (Some(ix), Some(_)) => (if c == 1 { ix.qpre.ptr } else { null }, ix.kpre.ptr),
                 _ => (null, null),
             };
+            let bqkv_p = lw.bqkv_ptr();
             unsafe {
                 launch(&self.k.qkv, (c as u32, (nq + 2 * nkv) as u32, 1), (d as u32, 1, 1), 0, s,
-                    kargs![self.qkv.ptr, lw.bqkv.ptr, self.inv_freq.ptr, self.att, c_i, start_i, nmax_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
+                    kargs![self.qkv.ptr, bqkv_p, self.inv_freq.ptr, self.att, c_i, start_i, nmax_i, self.qrot.ptr, ck, cv, qpre_p, kpre_p,
                            null, 0i32, 0i32, null, 0i32, 0i32, 0i32, 0i32, 0i32, 1.0f32, 0i32])?;
             }
             if let (Some(ix), Some(li)) = (&self.index, li) {
