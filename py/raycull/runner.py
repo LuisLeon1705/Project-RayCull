@@ -11,7 +11,7 @@ from collections import defaultdict
 import torch
 
 from .indexer import S, Cfg, Indexer, losses
-from .qwen import rotate_half, yarn_inv_freq
+from .qwen import llama3_inv_freq, rotate_half, yarn_inv_freq
 from .teacher import n_far
 
 DEV = "cuda"
@@ -104,8 +104,31 @@ def select(score, cand, keep):
     return (rank < K.view(1, -1, 1)) & cand.unsqueeze(0)
 
 
-def rope_apply(x, pos, factor, theta=1e6, orig_max=32768):
-    inv, att = yarn_inv_freq(x.shape[-1], theta, factor, orig_max)
+def rope_apply(x, pos, factor, theta=1e6, orig_max=32768, rope_scaling=None):
+    rs = rope_scaling or {}
+    kind = rs.get("rope_type") or rs.get("type")
+    if factor <= 1.0 and kind == "llama3":
+        inv, att = llama3_inv_freq(
+            x.shape[-1], theta,
+            float(rs.get("factor", 8.0)),
+            float(rs.get("low_freq_factor", 1.0)),
+            float(rs.get("high_freq_factor", 4.0)),
+            int(rs.get("original_max_position_embeddings", 8192)),
+        )
+    elif factor <= 1.0 and kind == "yarn":
+        inv, att = yarn_inv_freq(
+            x.shape[-1], theta,
+            float(rs.get("factor", 1.0)),
+            int(rs.get("original_max_position_embeddings", orig_max)),
+            float(rs.get("beta_fast", 32.0)),
+            float(rs.get("beta_slow", 1.0)),
+        )
+    elif factor <= 1.0 and kind == "linear":
+        sc = max(float(rs.get("factor", 1.0)), 1.0)
+        inv = (1.0 / (sc * (theta ** (torch.arange(0, x.shape[-1], 2, dtype=torch.float64) / x.shape[-1])))).float()
+        att = 1.0
+    else:
+        inv, att = yarn_inv_freq(x.shape[-1], theta, factor, orig_max)
     f = pos.float().to(x.device)[:, None] * inv.to(x.device)[None, :]
     emb = torch.cat([f, f], -1)
     return x * (emb.cos() * att) + rotate_half(x) * (emb.sin() * att)

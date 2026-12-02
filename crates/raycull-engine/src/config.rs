@@ -128,6 +128,29 @@ impl ModelConfig {
             (self.vocab_size * self.hidden_size * 2) as f64
         }
     }
+    /// Fracción de los pesos totales (sin `embed` en RAM) que corresponde a las `num_hidden_layers` capas transformer
+    /// (el resto corresponde a `lm_head`, norma final y `embed` si reside en VRAM).
+    pub fn layer_weight_fraction(&self, bf16: bool) -> f64 {
+        let (h, i, l, v, d, nq, nkv) = (
+            self.hidden_size as f64,
+            self.intermediate_size as f64,
+            self.num_hidden_layers as f64,
+            self.vocab_size as f64,
+            self.head_dim() as f64,
+            self.num_attention_heads as f64,
+            self.num_key_value_heads as f64,
+        );
+        let bpp = if bf16 { 2.0 } else { 68.0 / 128.0 };
+        let layers_b = l * ((h * (nq + 2.0 * nkv) * d + h * nq * d + 3.0 * h * i) * bpp + 2.0 * h * 2.0);
+        let non_layer_b = if self.tie_word_embeddings {
+            v * h * 2.0
+        } else if bf16 {
+            2.0 * v * h * 2.0
+        } else {
+            v * h * bpp
+        } + h * 2.0;
+        layers_b / (layers_b + non_layer_b).max(1.0)
+    }
     /// Qwen2.5-0.5B (para pruebas sin el fichero).
     pub fn qwen25_05b() -> Self {
         Self {
@@ -302,6 +325,8 @@ pub struct EngineConfig {
     pub hot_tokens: usize,
     /// Si false, el KV lejano de las capas de memoria vive entero en VRAM (sin nivel en RAM).
     pub cold_tier: bool,
+    /// Capas residentes en VRAM (`None` = todas). Las capas `N..nl` viven en RAM pinned y se transmiten con doble búfer.
+    pub vram_layers: Option<usize>,
 }
 
 impl EngineConfig {
@@ -411,6 +436,7 @@ impl EngineConfig {
             ticket_dim: 0,
             hot_tokens: 32 * 1024,
             cold_tier: true,
+            vram_layers: None,
         }
     }
 

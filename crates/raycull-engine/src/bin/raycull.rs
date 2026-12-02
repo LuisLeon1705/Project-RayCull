@@ -42,6 +42,9 @@ fn apply_budget(args: &[String], e: &mut EngineConfig) {
             e.set_k8_layers(a.parse().unwrap()..=b.parse().unwrap());
         }
     }
+    if let Some(v) = arg(args, "vram-layers").and_then(|v| v.parse().ok()) {
+        e.vram_layers = Some(v);
+    }
 }
 
 /// Dual Chunk Attention: --dca=on|off|auto (auto: si el modelo lo declara y el contexto pasa de un trozo);
@@ -315,28 +318,26 @@ fn weight_bytes_for(m: &ModelConfig, dir: &Path, force_bf16: bool) -> (f64, f64)
     }
 }
 
-/// Informe de RAM real: pinned (arena + kst + klo opcional + buzón) y, aparte, embedding en RAM normal si aplica.
+/// Informe de RAM real: pinned (arena + kst + klo opcional + pesos streaming + buzón) y, aparte, embedding en RAM normal si aplica.
 fn ram_report(q: &Qwen2) -> String {
     let emb = q.embed_ram_bytes();
+    let hw = q.host_weight_bytes;
+    let total_pin = q.pinned_ram_bytes();
     let base = match &q.tier {
         Some(t) => {
+            let mut parts = vec![
+                format!("arena {:.2}", gib(t.arena.bytes as f64)),
+                format!("kst {:.2}", gib(t.kst.bytes as f64)),
+            ];
             if let Some(klo) = &t.arena_klo {
-                format!(
-                    "{:.2} GiB pinned (arena {:.2} + kst {:.2} + k8 {:.2})",
-                    gib(t.pinned_bytes() as f64),
-                    gib(t.arena.bytes as f64),
-                    gib(t.kst.bytes as f64),
-                    gib(klo.bytes as f64),
-                )
-            } else {
-                format!(
-                    "{:.2} GiB pinned (arena {:.2} + kst {:.2})",
-                    gib(t.pinned_bytes() as f64),
-                    gib(t.arena.bytes as f64),
-                    gib(t.kst.bytes as f64),
-                )
+                parts.push(format!("k8 {:.2}", gib(klo.bytes as f64)));
             }
+            if hw > 0 {
+                parts.push(format!("pesos {:.2}", gib(hw as f64)));
+            }
+            format!("{:.2} GiB pinned ({})", gib(total_pin as f64), parts.join(" + "))
         }
+        None if hw > 0 => format!("{:.2} GiB pinned (pesos streaming)", gib(hw as f64)),
         None => "0.00 GiB pinned".into(),
     };
     if emb > 0 {
@@ -388,11 +389,16 @@ fn real_main() -> Result<()> {
                 .and_then(|p| TokIndexGpu::peek_dim(Path::new(&p)).ok())
                 .or_else(|| arg(&args, "ticket-dim").and_then(|v| v.parse().ok()))
                 .unwrap_or(0);
+            let vram_layers_opt: Option<usize> = arg(&args, "vram-layers").and_then(|v| v.parse().ok());
             let model_label = model_arg.as_deref().unwrap_or("default");
+            let vl_note = match vram_layers_opt {
+                Some(nv) if nv < m.num_hidden_layers => format!(" · --vram-layers={nv}/{}", m.num_hidden_layers),
+                _ => String::new(),
+            };
             println!(
-                "Modelo ({model_label}): {} capas · {}Q/{}KV (G={}) × {} dims · pesos VRAM {:.2} GiB (+ embed RAM {:.2} GiB) · {} flujo(s)",
+                "Modelo ({model_label}): {} capas · {}Q/{}KV (G={}) × {} dims · pesos Q4/bf16 {:.2} GiB (+ embed RAM {:.2} GiB){} · {} flujo(s)",
                 m.num_hidden_layers, m.num_attention_heads, m.num_key_value_heads, m.group(), m.head_dim(),
-                gib(wbytes), gib(emb_ram), flows
+                gib(wbytes), gib(emb_ram), vl_note, flows
             );
             println!("Límites del equipo: VRAM WDDM ≤ 7.40 GiB · RAM útil ≤ 42.00 GiB (aviso pinned > 30.00 GiB)");
             let fmt_status = |p: &plan::Plan| -> String {
@@ -400,13 +406,13 @@ fn real_main() -> Result<()> {
                 if al.is_empty() { "OK".into() } else { al.join(" | ") }
             };
             println!(
-                "\n{:<28} {:>8} {:>9} {:>10} {:>10} {:>11} {:>8}  {}",
+                "\n{:<30} {:>8} {:>9} {:>10} {:>10} {:>11} {:>8}  {}",
                 "preset / modo índice", "ctx", "VRAM GiB", "RAM pin", "RAM tot", "lect./paso", "tok/s", "estado (8G VRAM / 48G RAM)"
             );
             for &ctx in &ctxs {
                 let d = plan::dense_reference(&m, wbytes, ctx, flows);
                 println!(
-                    "{:<28} {:>8} {:>9.2} {:>10.2} {:>10.2} {:>9.0}MB {:>8.1}  {}",
+                    "{:<30} {:>8} {:>9.2} {:>10.2} {:>10.2} {:>9.0}MB {:>8.1}  {}",
                     "densa", ctx, gib(d.vram()), gib(d.ram()), gib(d.ram() + emb_ram),
                     d.step_bytes / 1e6, d.tokens_per_s(), fmt_status(&d)
                 );
@@ -417,13 +423,27 @@ fn real_main() -> Result<()> {
                 apply_budget(&args, &mut base);
 
                 let mut variants: Vec<(String, EngineConfig)> = Vec::new();
+                let mut detail_plan: Option<(String, plan::Plan)> = None;
                 if sec_sz_opt > 0 {
                     let mut custom = base.clone();
                     custom.index_dim = idx_dim;
                     custom.sector_size = sec_sz_opt;
                     custom.sector_topk = sec_topk_opt;
                     custom.ticket_dim = tk_dim_opt;
-                    variants.push((format!("sparse-all sec {sec_sz_opt}/{sec_topk_opt}"), custom));
+                    let lbl = if tk_dim_opt > 0 && tk_dim_opt != idx_dim {
+                        format!("sparse-all híb {sec_sz_opt}/{sec_topk_opt} d{tk_dim_opt}→{idx_dim}")
+                    } else {
+                        format!("sparse-all sec {sec_sz_opt}/{sec_topk_opt} (d={idx_dim})")
+                    };
+                    variants.push((lbl, custom));
+                    if tk_dim_opt == 0 {
+                        let mut custom_hyb = base.clone();
+                        custom_hyb.index_dim = 16;
+                        custom_hyb.sector_size = sec_sz_opt;
+                        custom_hyb.sector_topk = sec_topk_opt;
+                        custom_hyb.ticket_dim = 32;
+                        variants.push((format!("sparse-all híb {sec_sz_opt}/{sec_topk_opt} d32→16"), custom_hyb));
+                    }
                 }
                 let mut f16 = base.clone();
                 f16.index_dim = 16;
@@ -446,13 +466,24 @@ fn real_main() -> Result<()> {
                 hyb.ticket_dim = 32;
                 variants.push(("sparse-all híbrido 64/512".into(), hyb));
 
-                for (label, cfg_v) in variants {
+                for (vi, (label, cfg_v)) in variants.into_iter().enumerate() {
                     let r = plan::plan(&m, &cfg_v, wbytes, ctx, flows);
                     println!(
-                        "{:<28} {:>8} {:>9.2} {:>10.2} {:>10.2} {:>9.0}MB {:>8.1}  {}",
+                        "{:<30} {:>8} {:>9.2} {:>10.2} {:>10.2} {:>9.0}MB {:>8.1}  {}",
                         label, ctx, gib(r.vram()), gib(r.ram()), gib(r.ram() + emb_ram),
                         r.step_bytes / 1e6, r.tokens_per_s(), fmt_status(&r)
                     );
+                    if vi == 0 && (vram_layers_opt.is_some() || arg(&args, "detail").is_some()) {
+                        detail_plan = Some((label, r));
+                    }
+                }
+                if let Some((lbl, dp)) = detail_plan {
+                    println!("  Desglose [{lbl} @ ctx={ctx}]:");
+                    for it in &dp.items {
+                        if it.vram > 0.0 || it.ram > 0.0 {
+                            println!("    - {:<48} VRAM {:>6.2} GiB · RAM pin {:>6.2} GiB", it.name, gib(it.vram), gib(it.ram));
+                        }
+                    }
                 }
             }
             println!("\nValidación de presets (capas de memoria por defecto: {mem_layers:?}):");
@@ -927,8 +958,13 @@ fn real_main() -> Result<()> {
                         }
                         q.fill_synthetic(&gpu)?;
                         let (free1, _) = gpu.mem_info()?;
-                        let ram = q.tier.as_ref().map(|t| t.pinned_bytes() as f64).unwrap_or(0.0);
+                        let ram = q.pinned_ram_bytes() as f64;
                         let emb_note = if q.embed_ram_bytes() > 0 { format!(" (+emb {:.2})", gib(q.embed_ram_bytes() as f64)) } else { String::new() };
+                        let vl_note = if !q.host_layers.is_empty() {
+                            format!(" [vram {}/{}]", q.layers.len(), q.dims.nl)
+                        } else {
+                            String::new()
+                        };
                         let mut t = 1234u32;
                         let run = |q: &mut Qwen2, pos: usize, t: u32| -> raycull_cuda::Result<u32> {
                             if mode == "legacy" { q.forward(&[t % 50000 + 100], pos) } else { q.step(t % 50000 + 100, pos) }
@@ -942,8 +978,8 @@ fn real_main() -> Result<()> {
                             t = run(&mut q, ctx + warm + i, t)?;
                         }
                         let dt = t0.elapsed().as_secs_f64() / steps as f64;
-                        println!("{name:<15} {mode:<7} {ctx:>8} {:>9.1} {:>9.2} {:>9.2} {:>8.2}{}  {}", 1.0 / dt, dt * 1e3,
-                            gib(free0.saturating_sub(free1) as f64), gib(ram), emb_note, tier_report(&q, st0));
+                        println!("{name:<15} {mode:<7} {ctx:>8} {:>9.1} {:>9.2} {:>9.2} {:>8.2}{}  {}{}", 1.0 / dt, dt * 1e3,
+                            gib(free0.saturating_sub(free1) as f64), gib(ram), emb_note, tier_report(&q, st0), vl_note);
                     }
                 }
             }

@@ -28,7 +28,7 @@ crates/
     src/model/probe.rs, model/sector_sim.rs          sonda diagnóstica por capa/cabeza y simulador de sectores
     src/tier.rs, kv.rs, pool.rs                      nivel en RAM (tesela v4/K8 AVX2), caché CLOCK y pool fijado
     src/config.rs, plan.rs, weights.rs               configuración, presupuestos por capa y planificador VRAM/RAM
-    tests/gpu_kernels.rs                             tests de integración GPU (v4, LSE, DCA, tokidx, K8, sectores bbox)
+    tests/gpu_kernels.rs                             tests de integración GPU (v4, LSE, DCA, tokidx, K8, sectores, G=4/5, streaming)
   raycull-bench/     micro-benchmarks de hardware (b1..b6 + summary)
 py/                  cuantización int4 (`quantize_q4.py`), destilación del índice (`bigindex.py`), referencias y sondas
 scripts/             baterías de evaluación (`bateria_multiaguja.ps1`, KL, diagnóstico)
@@ -86,8 +86,17 @@ target\release\raycull.exe multineedle --model=models/qwen25-7b-1m-q4 ^
 cargo run --release -p raycull-bench -- all --quick --arena-gb=2
 ```
 
-### Flags del índice jerárquico por sectores (`--sector-size`)
+### Flags del índice jerárquico por sectores (`--sector-size`) y streaming de pesos (`--vram-layers`)
 
-- `--sector-size=S`: activa la búsqueda en 2 etapas con tickets `bbox [lo, hi]` int8 (múltiplo de 16 y `>= 64`, recomendado `64`; omitido = búsqueda plana original sin overhead).
+- `--sector-size=S`: activa la búsqueda en 2 etapas con tickets `bbox [lo, hi]` int8 (múltiplo de 16 y `>= 64`, recomendado `64` o `128`; omitido = búsqueda plana original sin overhead).
 - `--sector-topk=M`: número de sectores ganadores en la Etapa 1 (por defecto `512`, `32×` menos bloques en Etapa 2 con `S=64` a 1M).
 - `--ticket-index=PATH`: modo híbrido en streaming; construye y consulta los tickets `bbox` con un índice auxiliar (p. ej. `d=32`) sin reservar su tabla `[Nmax]` en VRAM, mientras la Etapa 2 refina sobre el índice primario (`--index`, p. ej. `d=16`). Ver [`results/hito_sectores_tickets.md`](results/hito_sectores_tickets.md).
+- `--vram-layers=N`: mantiene las primeras `N` capas en VRAM y streamea `N..nl` desde RAM pinned mediante doble búfer DMA compatible con CUDA Graph (cero impacto si se omite). Permite ejecutar modelos pesados en 8 GiB VRAM + 48 GiB RAM, p. ej. `Qwen2.5-14B-1M` (`G=5`) a 512K (`--vram-layers=20`, `6,71 GiB` VRAM / `28,14 GiB` RAM) o `Llama-3.1-8B` (`G=4`) a 1M (`--vram-layers=20`, `6,16 GiB` VRAM / `32,77 GiB` RAM):
+
+```powershell
+# Planificación sin checkpoint local usando perfiles integrados (G ∈ {4,5,6,7,8})
+target\release\raycull.exe plan --model=qwen25-14b --ctx=524288,1048576 --vram-layers=24 --sector-size=128 --sector-topk=512 --hot=2048 --top-blocks=128
+target\release\raycull.exe plan --model=llama31-8b --ctx=1048576 --vram-layers=20 --sector-size=128 --sector-topk=512 --hot=2048 --top-blocks=128
+```
+
+- **Entrenamiento del índice para `NKV = 8` (`py/bigindex.py`):** `--blocks 0` (por defecto) calcula automáticamente los bloques de capas manteniendo `U = capas_bloque × NKV ≤ 32` (`7B → 4`, `Llama-3.1-8B → 8`, `Qwen2.5-14B → 12`) y propaga `rope_scaling` (`llama3`, `yarn`, `linear`) en la destilación.

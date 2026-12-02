@@ -265,8 +265,9 @@ impl Qwen2 {
             launch(&self.k.embed, (1, 1, 1), (256, 1, 1), 0, s, kargs![idp, self.embed.ptr(), self.x.ptr, h_i])?;
         }
 
+        self.stage_begin()?;
         for l in 0..dm.nl {
-            let lw = &self.layers[l];
+            let lw = self.layer_prepare(l)?;
             unsafe {
                 launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln1.ptr, self.xn.ptr, h_i, eps])?;
             }
@@ -490,7 +491,9 @@ impl Qwen2 {
                 launch(&self.k.silu, (i_sz.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.gu.ptr, self.act.ptr, i_i, one])?;
             }
             self.linear(&lw.wd, self.act.ptr, self.x.ptr, 1, 1.0)?;
+            self.layer_release(l)?;
         }
+        self.stage_end()?;
 
         unsafe {
             launch(&self.k.rms, (1, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, self.norm.ptr, self.xn.ptr, h_i, eps])?;

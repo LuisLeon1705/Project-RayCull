@@ -329,8 +329,9 @@ impl Qwen2 {
             launch(&self.k.embed, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![idp, embp, self.x.ptr, h_i])?;
         }
         pf.ev_embed.record(s)?;
+        self.stage_begin()?;
         for l in 0..dm.nl {
-            let lw = &self.layers[l];
+            let lw = self.layer_prepare(l)?;
             unsafe {
                 launch(&self.k.rms, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.x.ptr, lw.ln1.ptr, self.xn.ptr, h_i, eps])?;
             }
@@ -579,7 +580,9 @@ impl Qwen2 {
                 launch(&self.k.silu, (((c * i_sz).div_ceil(256)).min(4096) as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.gu.ptr, self.act.ptr, i_i, c_i])?;
             }
             self.linear(&lw.wd, self.act.ptr, self.x.ptr, c, 1.0)?;
+            self.layer_release(l)?;
         }
+        self.stage_end()?;
         pf.ev_chunk.record(s)?;
         if !is_last {
             return Ok(0);

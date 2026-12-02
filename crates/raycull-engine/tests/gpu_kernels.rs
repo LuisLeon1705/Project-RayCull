@@ -12,6 +12,8 @@
 //!     incremental, cota superior `2× __dp4a`, equivalencia plena y búsqueda selectiva en 2 etapas.
 //!  7. Geometrías generalizadas `G=4` (Llama-3.1-8B: 32Q/8KV) y `G=5` (Qwen2.5-14B: 40Q/8KV): Tesela v4, `K8`,
 //!     `qkv_rope` sin sesgos QKV (`bias = nullptr`) y sectores híbridos (`tickets d=32 → blks d=16`).
+//!  8. Streaming de pesos por capa (`--vram-layers`) con doble búfer DMA (`HostBuf` → 2 ranuras VRAM) capturado
+//!     en CUDA Graph: paridad exacta bit a bit frente a pesos residentes en VRAM.
 use half::{bf16, f16};
 use raycull_cuda::*;
 use raycull_engine::tier::{attend_block, attend_block_klo, klo_bytes, kst_bytes, tile_bytes, tq_unrotate, PState, KGRP, TQ_LEVELS};
@@ -1794,5 +1796,155 @@ fn gpu_generalized_g4_g5_v4_k8_hybrid_sectors() -> Result<()> {
         }
     }
     assert!(max_err < 1e-4, "qkv_rope sin sesgo a pos={pos_2m}: error={max_err:.6}");
+    Ok(())
+}
+
+// =================================================================================================
+// 8. Streaming de pesos por capa (--vram-layers) con doble búfer DMA capturado en CUDA Graph
+// =================================================================================================
+
+#[test]
+#[ignore = "requiere GPU CUDA"]
+fn gpu_vram_layers_double_buffered_streaming_cuda_graph() -> Result<()> {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new(0)?;
+    let m = gpu.module(MODEL_CUBIN_D128_Q40_K8)?; // geometría Qwen2.5-14B
+    let f_gemv = m.func("gemv_q4")?;
+    let s = Stream::new()?;
+    let copy = Stream::new()?;
+    let ev_ready = [Event::new(false)?, Event::new(false)?];
+    let ev_free = [Event::new(false)?, Event::new(false)?];
+    let ev_join = Event::new(false)?;
+
+    let (nl, n, k) = (6usize, 512usize, 512usize);
+    let (q_bytes, sm_bytes) = (n * (k / 2), n * (k / 128) * 2);
+    let mut rng = Rng::new(14_000);
+
+    // Pesos sintéticos Q4 g128 para 6 capas: copias en VRAM (referencia) y en RAM pinned (streaming)
+    let mut vram_w = Vec::with_capacity(nl);
+    let mut host_w = Vec::with_capacity(nl);
+    for _ in 0..nl {
+        let qh: Vec<u8> = (0..q_bytes).map(|_| (rng.next() & 0xff) as u8).collect();
+        let sh: Vec<f16> = (0..sm_bytes / 2).map(|_| f16::from_f32(0.01 + 0.02 * rng.sym().abs())).collect();
+        let mh: Vec<f16> = (0..sm_bytes / 2).map(|_| f16::from_f32(rng.sym() * 0.05)).collect();
+
+        let (dq, ds, dm) = (gpu.alloc(q_bytes)?, gpu.alloc(sm_bytes)?, gpu.alloc(sm_bytes)?);
+        htod(dq.ptr, &qh)?;
+        htod(ds.ptr, &sh)?;
+        htod(dm.ptr, &mh)?;
+        vram_w.push((dq, ds, dm));
+
+        let mut hq = gpu.alloc_host(q_bytes, HOST_PORTABLE)?;
+        hq.as_mut_slice::<u8>().copy_from_slice(&qh);
+        let mut hs = gpu.alloc_host(sm_bytes, HOST_PORTABLE)?;
+        hs.as_mut_slice::<f16>().copy_from_slice(&sh);
+        let mut hm = gpu.alloc_host(sm_bytes, HOST_PORTABLE)?;
+        hm.as_mut_slice::<f16>().copy_from_slice(&mh);
+        host_w.push((hq, hs, hm));
+    }
+
+    let slots = [
+        (gpu.alloc(q_bytes)?, gpu.alloc(sm_bytes)?, gpu.alloc(sm_bytes)?),
+        (gpu.alloc(q_bytes)?, gpu.alloc(sm_bytes)?, gpu.alloc(sm_bytes)?),
+    ];
+    let x_dev = gpu.alloc(k * 2)?;
+    let y_ref = gpu.alloc(n * 4)?;
+    let y_got = gpu.alloc(n * 4)?;
+    let (n_i, k_i) = (n as i32, k as i32);
+
+    // Probamos vram_layers = 0 (todas en RAM, 2 ranuras), 2 (mixto, 2 ranuras) y 5 (1 sola capa en RAM, 1 ranura)
+    for vram_n in [0usize, 2, 5] {
+        let n_host = nl - vram_n;
+        let n_slots = n_host.min(2);
+        let enqueue_streamed = |y_ptr: u64| -> Result<()> {
+            // stage_begin
+            for slot in 0..n_slots {
+                ev_free[slot].record(&s)?;
+                copy.wait(&ev_free[slot])?;
+                let (hq, hs, hm) = &host_w[vram_n + slot];
+                let (dq, ds, dm) = &slots[slot];
+                unsafe {
+                    htod_async(dq.ptr, hq.ptr, hq.bytes, &copy)?;
+                    htod_async(ds.ptr, hs.ptr, hs.bytes, &copy)?;
+                    htod_async(dm.ptr, hm.ptr, hm.bytes, &copy)?;
+                }
+                ev_ready[slot].record(&copy)?;
+            }
+            for l in 0..nl {
+                let (qp, sp, mp) = if l < vram_n {
+                    let (dq, ds, dm) = &vram_w[l];
+                    (dq.ptr, ds.ptr, dm.ptr)
+                } else {
+                    let slot = (l - vram_n) % n_slots;
+                    s.wait(&ev_ready[slot])?;
+                    let (dq, ds, dm) = &slots[slot];
+                    (dq.ptr, ds.ptr, dm.ptr)
+                };
+                let beta = if l == 0 { 0.0f32 } else { 1.0f32 };
+                unsafe {
+                    launch(&f_gemv, (n.div_ceil(8) as u32, 1, 1), (256, 1, 1), 0, &s,
+                        kargs![qp, sp, mp, x_dev.ptr, y_ptr, n_i, k_i, beta])?;
+                }
+                if l >= vram_n {
+                    let hi = l - vram_n;
+                    let next_hi = hi + n_slots;
+                    if next_hi < n_host {
+                        let slot = hi % n_slots;
+                        ev_free[slot].record(&s)?;
+                        copy.wait(&ev_free[slot])?;
+                        let (hq, hs, hm) = &host_w[vram_n + next_hi];
+                        let (dq, ds, dm) = &slots[slot];
+                        unsafe {
+                            htod_async(dq.ptr, hq.ptr, hq.bytes, &copy)?;
+                            htod_async(ds.ptr, hs.ptr, hs.bytes, &copy)?;
+                            htod_async(dm.ptr, hm.ptr, hm.bytes, &copy)?;
+                        }
+                        ev_ready[slot].record(&copy)?;
+                    }
+                }
+            }
+            // stage_end (unión limpia del stream auxiliar antes de cerrar el grafo)
+            ev_join.record(&copy)?;
+            s.wait(&ev_join)
+        };
+
+        // Captura el pipeline entero en un único CUDA Graph y relánzalo 3 veces con entradas distintas
+        s.begin_capture()?;
+        let cap_r = enqueue_streamed(y_got.ptr);
+        let graph = s.end_capture();
+        cap_r?;
+        let graph = graph?;
+
+        for iter in 0..3usize {
+            let xh: Vec<bf16> = (0..k).map(|_| bf16::from_f32(rng.sym())).collect();
+            htod(x_dev.ptr, &xh)?;
+
+            // Referencia todo-VRAM
+            for l in 0..nl {
+                let (dq, ds, dm) = &vram_w[l];
+                let beta = if l == 0 { 0.0f32 } else { 1.0f32 };
+                unsafe {
+                    launch(&f_gemv, (n.div_ceil(8) as u32, 1, 1), (256, 1, 1), 0, &s,
+                        kargs![dq.ptr, ds.ptr, dm.ptr, x_dev.ptr, y_ref.ptr, n_i, k_i, beta])?;
+                }
+            }
+            // Streaming capturado en CUDA Graph
+            graph.launch(&s)?;
+            s.sync()?;
+
+            let mut out_ref = vec![0f32; n];
+            let mut out_got = vec![0f32; n];
+            dtoh(&mut out_ref, y_ref.ptr)?;
+            dtoh(&mut out_got, y_got.ptr)?;
+            assert_eq!(out_got, out_ref, "vram_layers={vram_n} iter={iter}: streaming CUDA Graph difiere de VRAM");
+
+            // Streaming eager directo
+            enqueue_streamed(y_got.ptr)?;
+            s.sync()?;
+            dtoh(&mut out_got, y_got.ptr)?;
+            assert_eq!(out_got, out_ref, "vram_layers={vram_n} iter={iter}: streaming eager difiere de VRAM");
+        }
+    }
+    copy.sync()?;
     Ok(())
 }

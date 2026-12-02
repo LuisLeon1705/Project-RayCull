@@ -65,25 +65,31 @@ def unit_data(rec, layers, nkv=None):
         "qh": q.view(Q, L, nkv, G, hd).permute(1, 2, 3, 0, 4).reshape(L * nkv, G, Q, hd),  # por cabeza
         "pos": rec["pos"], "yarn": rec["yarn"],
         "theta": rec.get("theta", 1e6), "orig_max": rec.get("orig_max", 32768),
+        "rope_scaling": rec.get("rope_scaling"),
     }
 
 
 @torch.no_grad()
-def teacher_tokens(u, S, chunk=8):
-    """Distribución del profesor sobre tokens lejanos [U, Q, N] y masa lejana [U, Q] (por grupos de unidades)."""
+def teacher_tokens(u, S, chunk=0):
+    """Distribución del profesor sobre tokens lejanos [U, Q, N] y masa lejana [U, Q] (por grupos de unidades).
+    Con `chunk <= 0` ajusta automáticamente el micro-lote de unidades para acotar VRAM a ~256 MiB en cualquier G/NKV."""
     keys_all = u["keys"]
     U, N, hd = keys_all.shape
+    if chunk <= 0:
+        G, Q = u["qh"].shape[1], u["qh"].shape[2]
+        bytes_per_u = max(1, 2 * G * Q * N * 4)
+        chunk = max(1, min(U, (256 << 20) // bytes_per_u))
     pos = u["pos"].to(DEV)
     s = torch.arange(N, device=DEV)
     causal = s[None, :] <= pos[:, None]  # [Q, N]
     nf = ((pos + 1 - W) // S).clamp_min(0)
     far = (s[None, :] >= SINK) & (s[None, :] < nf[:, None] * S)  # [Q, N]
     out = []
+    th, om, rs = u.get("theta", 1e6), u.get("orig_max", 32768), u.get("rope_scaling")
     for a in range(0, U, chunk):
         keys = keys_all[a:a + chunk].to(DEV).float()
-        th, om = u.get("theta", 1e6), u.get("orig_max", 32768)
-        kp = rope_apply(keys, torch.arange(N), u["yarn"], th, om)
-        qp = rope_apply(u["qh"][a:a + chunk].to(DEV).float(), pos, u["yarn"], th, om)  # [u, G, Q, hd]
+        kp = rope_apply(keys, torch.arange(N), u["yarn"], th, om, rope_scaling=rs)
+        qp = rope_apply(u["qh"][a:a + chunk].to(DEV).float(), pos, u["yarn"], th, om, rope_scaling=rs)  # [u, G, Q, hd]
         lg = torch.einsum("ugqd,und->ugqn", qp, kp) / hd**0.5
         p = torch.softmax(lg.masked_fill(~causal[None, None], -float("inf")), -1).mean(1)  # [u, Q, N]
         out.append(p * far[None])

@@ -118,6 +118,126 @@ impl LayerW {
     pub fn bqkv_ptr(&self) -> u64 {
         self.bqkv.as_ref().map(|b| b.ptr).unwrap_or(0)
     }
+
+    pub fn bytes(&self) -> usize {
+        self.wqkv.bytes()
+            + self.bqkv.as_ref().map(|b| b.bytes).unwrap_or(0)
+            + self.wo.bytes()
+            + self.wgu.bytes()
+            + self.wd.bytes()
+            + self.ln1.bytes
+            + self.ln2.bytes
+    }
+}
+
+/// Proyección lineal residente en RAM pinned (para streaming por capa con `--vram-layers=N`).
+pub enum HostLin {
+    Bf16(HostBuf),
+    Q4 { q: HostBuf, s: HostBuf, m: HostBuf },
+}
+
+pub struct HostLinW {
+    pub lin: HostLin,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl HostLinW {
+    pub fn bytes(&self) -> usize {
+        match &self.lin {
+            HostLin::Bf16(b) => b.bytes,
+            HostLin::Q4 { q, s, m } => q.bytes + s.bytes + m.bytes,
+        }
+    }
+
+    fn copy_to_async(&self, dst: &LinW, s: &Stream) -> Result<()> {
+        debug_assert_eq!((self.n, self.k), (dst.n, dst.k));
+        match (&self.lin, &dst.lin) {
+            (HostLin::Bf16(src), Lin::Bf16(d)) => unsafe { htod_async(d.ptr, src.ptr, src.bytes, s) },
+            (HostLin::Q4 { q, s: sc, m }, Lin::Q4 { q: dq, s: dsc, m: dm }) => unsafe {
+                htod_async(dq.ptr, q.ptr, q.bytes, s)?;
+                htod_async(dsc.ptr, sc.ptr, sc.bytes, s)?;
+                htod_async(dm.ptr, m.ptr, m.bytes, s)
+            },
+            _ => Err("incompatibilidad de formato HostLinW → LinW".into()),
+        }
+    }
+}
+
+/// Pesos completos de una capa transformer residentes en RAM pinned (`--vram-layers=N`).
+pub struct HostLayerW {
+    pub wqkv: HostLinW,
+    pub bqkv: Option<HostBuf>,
+    pub wo: HostLinW,
+    pub wgu: HostLinW,
+    pub wd: HostLinW,
+    pub ln1: HostBuf,
+    pub ln2: HostBuf,
+}
+
+impl HostLayerW {
+    pub fn bytes(&self) -> usize {
+        self.wqkv.bytes()
+            + self.bqkv.as_ref().map(|b| b.bytes).unwrap_or(0)
+            + self.wo.bytes()
+            + self.wgu.bytes()
+            + self.wd.bytes()
+            + self.ln1.bytes
+            + self.ln2.bytes
+    }
+
+    fn alloc_vram_slot(&self, gpu: &Gpu) -> Result<LayerW> {
+        let alloc_lin = |h: &HostLinW| -> Result<LinW> {
+            let lin = match &h.lin {
+                HostLin::Bf16(b) => Lin::Bf16(gpu.alloc(b.bytes)?),
+                HostLin::Q4 { q, s, m } => Lin::Q4 {
+                    q: gpu.alloc(q.bytes)?,
+                    s: gpu.alloc(s.bytes)?,
+                    m: gpu.alloc(m.bytes)?,
+                },
+            };
+            Ok(LinW { lin, n: h.n, k: h.k })
+        };
+        Ok(LayerW {
+            wqkv: alloc_lin(&self.wqkv)?,
+            bqkv: match &self.bqkv {
+                Some(b) => Some(gpu.alloc(b.bytes)?),
+                None => None,
+            },
+            wo: alloc_lin(&self.wo)?,
+            wgu: alloc_lin(&self.wgu)?,
+            wd: alloc_lin(&self.wd)?,
+            ln1: gpu.alloc(self.ln1.bytes)?,
+            ln2: gpu.alloc(self.ln2.bytes)?,
+        })
+    }
+
+    fn copy_to_async(&self, dst: &LayerW, s: &Stream) -> Result<()> {
+        self.wqkv.copy_to_async(&dst.wqkv, s)?;
+        if let (Some(src), Some(d)) = (&self.bqkv, &dst.bqkv) {
+            unsafe {
+                htod_async(d.ptr, src.ptr, src.bytes, s)?;
+            }
+        }
+        self.wo.copy_to_async(&dst.wo, s)?;
+        self.wgu.copy_to_async(&dst.wgu, s)?;
+        self.wd.copy_to_async(&dst.wd, s)?;
+        unsafe {
+            htod_async(dst.ln1.ptr, self.ln1.ptr, self.ln1.bytes, s)?;
+            htod_async(dst.ln2.ptr, self.ln2.ptr, self.ln2.bytes, s)?;
+        }
+        Ok(())
+    }
+}
+
+/// Doble búfer en VRAM + stream DMA dedicado para streamear capas residentes en RAM pinned.
+/// Compatible con captura en CUDA Graph (bifurcación/unión estricta mediante eventos y punteros fijos).
+pub(super) struct WeightStage {
+    pub(super) slots: Vec<LayerW>, // 1 ranura si solo hay 1 capa en RAM, 2 ranuras en caso general
+    pub(super) copy: Stream,
+    ev_ready: [Event; 2],
+    ev_free: [Event; 2],
+    ev_join: Event,
 }
 
 /// Tabla de embeddings: en VRAM, o en RAM normal (no bloqueada: la memoria bloqueada se reserva para el arena);
@@ -520,8 +640,13 @@ pub struct Qwen2 {
     lm_head: Option<LinW>,
     norm: DevBuf,
     pub layers: Vec<LayerW>,
-    /// Bytes de pesos en VRAM (capas + lm_head + normas).
+    /// Capas restantes (`vram_layers..nl`) residentes en RAM pinned cuando `--vram-layers=N` está activo.
+    pub host_layers: Vec<HostLayerW>,
+    pub(super) weight_stage: Option<WeightStage>,
+    /// Bytes de pesos en VRAM (capas residentes + ranuras de staging + lm_head + normas).
     pub weight_bytes: usize,
+    /// Bytes de pesos en RAM pinned (capas en streaming; 0 si todas residen en VRAM).
+    pub host_weight_bytes: usize,
     /// Dual Chunk Attention (None: RoPE normal en todas las posiciones).
     pub dca: Option<Dca>,
     deq: Option<DevBuf>, // bf16 [n·k] máx., reservado solo durante el prefill (int4 con varias filas)
@@ -582,12 +707,33 @@ fn upload(gpu: &Gpu, data: &[u8]) -> Result<DevBuf> {
     Ok(b)
 }
 
-/// Lee una proyección int4 (`{p}.q/.s/.m`) del fichero q4.
+fn upload_host(gpu: &Gpu, data: &[u8]) -> Result<HostBuf> {
+    let mut b = gpu.alloc_host(data.len(), HOST_PORTABLE)?;
+    b.as_mut_slice::<u8>().copy_from_slice(data);
+    Ok(b)
+}
+
+/// Lee una proyección int4 (`{p}.q/.s/.m`) del fichero q4 a VRAM.
 fn load_q4(gpu: &Gpu, st: &SafeTensors, p: &str) -> Result<LinW> {
     let t = st.tensor(&format!("{p}.q")).map_err(|e| format!("{p}.q: {e}"))?;
     let (n, k) = (t.shape()[0], t.shape()[1] * 8);
     Ok(LinW {
         lin: Lin::Q4 { q: upload(gpu, t.data())?, s: upload(gpu, bytes(st, &format!("{p}.s"))?)?, m: upload(gpu, bytes(st, &format!("{p}.m"))?)? },
+        n,
+        k,
+    })
+}
+
+/// Lee una proyección int4 (`{p}.q/.s/.m`) del fichero q4 a RAM pinned (para streaming por capa).
+fn load_q4_host(gpu: &Gpu, st: &SafeTensors, p: &str) -> Result<HostLinW> {
+    let t = st.tensor(&format!("{p}.q")).map_err(|e| format!("{p}.q: {e}"))?;
+    let (n, k) = (t.shape()[0], t.shape()[1] * 8);
+    Ok(HostLinW {
+        lin: HostLin::Q4 {
+            q: upload_host(gpu, t.data())?,
+            s: upload_host(gpu, bytes(st, &format!("{p}.s"))?)?,
+            m: upload_host(gpu, bytes(st, &format!("{p}.m"))?)?,
+        },
         n,
         k,
     })
@@ -615,23 +761,42 @@ impl Qwen2 {
         let f = std::fs::File::open(dir.join(if q4 { Q4_FILE } else { "model.safetensors" }))?;
         let mmap = unsafe { memmap2::Mmap::map(&f)? };
         let st = SafeTensors::deserialize(&mmap)?;
-        let mut layers = Vec::new();
+        let vram_n = ecfg.vram_layers.unwrap_or(dm.nl).min(dm.nl);
+        let mut layers = Vec::with_capacity(vram_n);
+        let mut host_layers = Vec::with_capacity(dm.nl - vram_n);
         for l in 0..dm.nl {
+            let on_vram = l < vram_n;
             if q4 {
                 let p = format!("l.{l}.");
-                let bqkv = match st.tensor(&format!("{p}qkv.b")) {
-                    Ok(t) => Some(upload(gpu, t.data())?),
-                    Err(_) => None,
-                };
-                layers.push(LayerW {
-                    wqkv: load_q4(gpu, &st, &format!("{p}qkv"))?,
-                    bqkv,
-                    wo: load_q4(gpu, &st, &format!("{p}o"))?,
-                    wgu: load_q4(gpu, &st, &format!("{p}gu"))?,
-                    wd: load_q4(gpu, &st, &format!("{p}d"))?,
-                    ln1: upload(gpu, bytes(&st, &format!("{p}ln1"))?)?,
-                    ln2: upload(gpu, bytes(&st, &format!("{p}ln2"))?)?,
-                });
+                if on_vram {
+                    let bqkv = match st.tensor(&format!("{p}qkv.b")) {
+                        Ok(t) => Some(upload(gpu, t.data())?),
+                        Err(_) => None,
+                    };
+                    layers.push(LayerW {
+                        wqkv: load_q4(gpu, &st, &format!("{p}qkv"))?,
+                        bqkv,
+                        wo: load_q4(gpu, &st, &format!("{p}o"))?,
+                        wgu: load_q4(gpu, &st, &format!("{p}gu"))?,
+                        wd: load_q4(gpu, &st, &format!("{p}d"))?,
+                        ln1: upload(gpu, bytes(&st, &format!("{p}ln1"))?)?,
+                        ln2: upload(gpu, bytes(&st, &format!("{p}ln2"))?)?,
+                    });
+                } else {
+                    let bqkv = match st.tensor(&format!("{p}qkv.b")) {
+                        Ok(t) => Some(upload_host(gpu, t.data())?),
+                        Err(_) => None,
+                    };
+                    host_layers.push(HostLayerW {
+                        wqkv: load_q4_host(gpu, &st, &format!("{p}qkv"))?,
+                        bqkv,
+                        wo: load_q4_host(gpu, &st, &format!("{p}o"))?,
+                        wgu: load_q4_host(gpu, &st, &format!("{p}gu"))?,
+                        wd: load_q4_host(gpu, &st, &format!("{p}d"))?,
+                        ln1: upload_host(gpu, bytes(&st, &format!("{p}ln1"))?)?,
+                        ln2: upload_host(gpu, bytes(&st, &format!("{p}ln2"))?)?,
+                    });
+                }
             } else {
                 let p = format!("model.layers.{l}.");
                 let cat = |names: &[&str]| -> Result<Vec<u8>> {
@@ -641,22 +806,57 @@ impl Qwen2 {
                     }
                     Ok(v)
                 };
-                let bf = |data: Vec<u8>, n: usize, k: usize| -> Result<LinW> { Ok(LinW { lin: Lin::Bf16(upload(gpu, &data)?), n, k }) };
-                let bqkv = match cat(&["self_attn.q_proj.bias", "self_attn.k_proj.bias", "self_attn.v_proj.bias"]) {
-                    Ok(b) => Some(upload(gpu, &b)?),
-                    Err(_) => None,
-                };
-                layers.push(LayerW {
-                    wqkv: bf(cat(&["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"])?, dm.qkv(), dm.h)?,
-                    bqkv,
-                    wo: bf(bytes(&st, &format!("{p}self_attn.o_proj.weight"))?.to_vec(), dm.h, dm.nq * dm.d)?,
-                    wgu: bf(cat(&["mlp.gate_proj.weight", "mlp.up_proj.weight"])?, 2 * dm.i, dm.h)?,
-                    wd: bf(bytes(&st, &format!("{p}mlp.down_proj.weight"))?.to_vec(), dm.h, dm.i)?,
-                    ln1: upload(gpu, bytes(&st, &format!("{p}input_layernorm.weight"))?)?,
-                    ln2: upload(gpu, bytes(&st, &format!("{p}post_attention_layernorm.weight"))?)?,
-                });
+                if on_vram {
+                    let bf = |data: Vec<u8>, n: usize, k: usize| -> Result<LinW> { Ok(LinW { lin: Lin::Bf16(upload(gpu, &data)?), n, k }) };
+                    let bqkv = match cat(&["self_attn.q_proj.bias", "self_attn.k_proj.bias", "self_attn.v_proj.bias"]) {
+                        Ok(b) => Some(upload(gpu, &b)?),
+                        Err(_) => None,
+                    };
+                    layers.push(LayerW {
+                        wqkv: bf(cat(&["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"])?, dm.qkv(), dm.h)?,
+                        bqkv,
+                        wo: bf(bytes(&st, &format!("{p}self_attn.o_proj.weight"))?.to_vec(), dm.h, dm.nq * dm.d)?,
+                        wgu: bf(cat(&["mlp.gate_proj.weight", "mlp.up_proj.weight"])?, 2 * dm.i, dm.h)?,
+                        wd: bf(bytes(&st, &format!("{p}mlp.down_proj.weight"))?.to_vec(), dm.h, dm.i)?,
+                        ln1: upload(gpu, bytes(&st, &format!("{p}input_layernorm.weight"))?)?,
+                        ln2: upload(gpu, bytes(&st, &format!("{p}post_attention_layernorm.weight"))?)?,
+                    });
+                } else {
+                    let bf_h = |data: Vec<u8>, n: usize, k: usize| -> Result<HostLinW> {
+                        Ok(HostLinW { lin: HostLin::Bf16(upload_host(gpu, &data)?), n, k })
+                    };
+                    let bqkv = match cat(&["self_attn.q_proj.bias", "self_attn.k_proj.bias", "self_attn.v_proj.bias"]) {
+                        Ok(b) => Some(upload_host(gpu, &b)?),
+                        Err(_) => None,
+                    };
+                    host_layers.push(HostLayerW {
+                        wqkv: bf_h(cat(&["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"])?, dm.qkv(), dm.h)?,
+                        bqkv,
+                        wo: bf_h(bytes(&st, &format!("{p}self_attn.o_proj.weight"))?.to_vec(), dm.h, dm.nq * dm.d)?,
+                        wgu: bf_h(cat(&["mlp.gate_proj.weight", "mlp.up_proj.weight"])?, 2 * dm.i, dm.h)?,
+                        wd: bf_h(bytes(&st, &format!("{p}mlp.down_proj.weight"))?.to_vec(), dm.h, dm.i)?,
+                        ln1: upload_host(gpu, bytes(&st, &format!("{p}input_layernorm.weight"))?)?,
+                        ln2: upload_host(gpu, bytes(&st, &format!("{p}post_attention_layernorm.weight"))?)?,
+                    });
+                }
             }
         }
+        let weight_stage = if !host_layers.is_empty() {
+            let n_slots = host_layers.len().min(2);
+            let mut slots = Vec::with_capacity(n_slots);
+            for _ in 0..n_slots {
+                slots.push(host_layers[0].alloc_vram_slot(gpu)?);
+            }
+            Some(WeightStage {
+                slots,
+                copy: Stream::new()?,
+                ev_ready: [Event::new(false)?, Event::new(false)?],
+                ev_free: [Event::new(false)?, Event::new(false)?],
+                ev_join: Event::new(false)?,
+            })
+        } else {
+            None
+        };
         let (embed, norm, lm_head) = if q4 {
             // embedding en RAM normal: solo se copian las filas de cada trozo a un búfer mapeado
             let e = bytes(&st, "embed")?;
@@ -675,16 +875,32 @@ impl Qwen2 {
         if lm_head.is_none() && matches!(embed, Embed::Host { .. }) {
             return Err("embedding atado en RAM: no soportado (el lm_head necesita los pesos en VRAM)".into());
         }
-        let mut weight_bytes = layers.iter().map(|l| l.wqkv.bytes() + l.wo.bytes() + l.wgu.bytes() + l.wd.bytes() + l.ln1.bytes * 2).sum::<usize>()
+        let stage_bytes = weight_stage.as_ref().map(|ws| ws.slots.iter().map(|s| s.bytes()).sum::<usize>()).unwrap_or(0);
+        let mut weight_bytes = layers.iter().map(|l| l.bytes()).sum::<usize>()
+            + stage_bytes
             + norm.bytes
             + lm_head.as_ref().map(|w| w.bytes()).unwrap_or(0);
         if let Embed::Dev(b) = &embed {
             weight_bytes += b.bytes;
         }
+        let host_weight_bytes: usize = host_layers.iter().map(|l| l.bytes()).sum();
         // tamaño del búfer bf16 de descuantización del prefill (solo capas; se reserva bajo demanda en prefill_with
         // y se libera al terminar para devolver hasta 272 MB de VRAM al decode)
-        let deq_elems = layers.iter().flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd])
-            .filter(|w| matches!(w.lin, Lin::Q4 { .. })).map(|w| w.n * w.k).max().map(|nk| nk.min(DEQ_MAX)).unwrap_or(0);
+        let deq_elems = layers
+            .iter()
+            .flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd])
+            .filter(|w| matches!(w.lin, Lin::Q4 { .. }))
+            .map(|w| w.n * w.k)
+            .chain(
+                host_layers
+                    .iter()
+                    .flat_map(|l| [&l.wqkv, &l.wo, &l.wgu, &l.wd])
+                    .filter(|w| matches!(w.lin, HostLin::Q4 { .. }))
+                    .map(|w| w.n * w.k),
+            )
+            .max()
+            .map(|nk| nk.min(DEQ_MAX))
+            .unwrap_or(0);
         let m = gpu.module(model_cubin)?;
         let k = Kern {
             embed: m.func("embed_gather")?,
@@ -773,7 +989,10 @@ impl Qwen2 {
             lm_head,
             norm,
             layers,
+            host_layers,
+            weight_stage,
             weight_bytes,
+            host_weight_bytes,
             dca: None,
             deq: None,
             deq_elems,
@@ -992,6 +1211,59 @@ impl Qwen2 {
         }
     }
 
+    /// Inicia la prelectura doble búfer de las primeras capas residentes en RAM pinned (`--vram-layers`).
+    /// Sin efecto (coste cero) cuando todas las capas residen en VRAM.
+    pub(super) fn stage_begin(&self) -> Result<()> {
+        let Some(st) = &self.weight_stage else { return Ok(()); };
+        for (slot, hl) in self.host_layers.iter().take(st.slots.len()).enumerate() {
+            st.ev_free[slot].record(&self.stream)?;
+            st.copy.wait(&st.ev_free[slot])?;
+            hl.copy_to_async(&st.slots[slot], &st.copy)?;
+            st.ev_ready[slot].record(&st.copy)?;
+        }
+        Ok(())
+    }
+
+    /// Devuelve los pesos en VRAM de la capa `l` (residentes o en su ranura de staging tras esperar `ev_ready`).
+    #[inline]
+    pub(super) fn layer_prepare(&self, l: usize) -> Result<&LayerW> {
+        if l < self.layers.len() {
+            return Ok(&self.layers[l]);
+        }
+        let st = self.weight_stage.as_ref().expect("weight_stage activo para capas en RAM");
+        let hi = l - self.layers.len();
+        let slot = hi % st.slots.len();
+        self.stream.wait(&st.ev_ready[slot])?;
+        Ok(&st.slots[slot])
+    }
+
+    /// Libera la ranura de staging de la capa `l` y lanza la copia DMA de la capa `l + slots.len()` en el stream auxiliar.
+    #[inline]
+    pub(super) fn layer_release(&self, l: usize) -> Result<()> {
+        if l < self.layers.len() {
+            return Ok(());
+        }
+        let st = self.weight_stage.as_ref().expect("weight_stage activo para capas en RAM");
+        let hi = l - self.layers.len();
+        let n_slots = st.slots.len();
+        let next_hi = hi + n_slots;
+        if next_hi < self.host_layers.len() {
+            let slot = hi % n_slots;
+            st.ev_free[slot].record(&self.stream)?;
+            st.copy.wait(&st.ev_free[slot])?;
+            self.host_layers[next_hi].copy_to_async(&st.slots[slot], &st.copy)?;
+            st.ev_ready[slot].record(&st.copy)?;
+        }
+        Ok(())
+    }
+
+    /// Une el stream DMA de pesos con el stream principal al final del bucle de capas (obligatorio para CUDA Graph).
+    pub(super) fn stage_end(&self) -> Result<()> {
+        let Some(st) = &self.weight_stage else { return Ok(()); };
+        st.ev_join.record(&st.copy)?;
+        self.stream.wait(&st.ev_join)
+    }
+
     fn layer_cache(&self, l: usize) -> (u64, u64) {
         let per = self.dims.nkv * self.nmax * self.dims.d * 2;
         let (k, v) = (self.cache_k.as_ref().expect("caché completa"), self.cache_v.as_ref().expect("caché completa"));
@@ -1022,8 +1294,9 @@ impl Qwen2 {
         unsafe {
             launch(&self.k.embed, (c as u32, 1, 1), (256, 1, 1), 0, s, kargs![idp, embp, self.x.ptr, h_i])?;
         }
+        self.stage_begin()?;
         for l in 0..dm.nl {
-            let lw = &self.layers[l];
+            let lw = self.layer_prepare(l)?;
             let (ck, cv) = self.layer_cache(l);
             let null = 0u64;
             unsafe {
@@ -1130,7 +1403,9 @@ impl Qwen2 {
                 launch(&self.k.silu, (((c * i_sz).div_ceil(256)).min(4096) as u32, 1, 1), (256, 1, 1), 0, s, kargs![self.gu.ptr, self.act.ptr, i_i, rows])?;
             }
             self.linear(&lw.wd, self.act.ptr, self.x.ptr, c, 1.0)?;
+            self.layer_release(l)?;
         }
+        self.stage_end()?;
         if att_sum.1 > 0 {
             self.last_attended = att_sum.0 / att_sum.1 as f64;
         }
@@ -1237,6 +1512,11 @@ impl Qwen2 {
             Embed::Dev(_) => 0,
             Embed::Host { data, .. } => data.len(),
         }
+    }
+
+    /// Bytes totales de RAM bloqueada (pinned): nivel frío en RAM + capas de pesos en streaming.
+    pub fn pinned_ram_bytes(&self) -> usize {
+        self.tier.as_ref().map(|t| t.pinned_bytes()).unwrap_or(0) + self.host_weight_bytes
     }
 
     /// Logits del último forward (f32, vocabulario completo).

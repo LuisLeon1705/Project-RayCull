@@ -18,9 +18,13 @@ RTX 3070 de 8 GB de VRAM y 48 GB de RAM bajo Windows WDDM. Cada decisión remite
   utiliza desplazamientos de 64 bits comprobados (`arena_tile_offset`, `kst_group_offset`, `klo_tile_offset`) para contextos
   ≥ 2M tokens (`> 4 GiB`). `qkv_rope` admite `bias = nullptr` y `model.rs` aplica automáticamente `rope_scaling` (`llama3`,
   `yarn`, `linear`) desde `config.json`.
-- **Pesos int4 (`py/quantize_q4.py`):** asimétrico por grupos de 128, RTN (`raycull_q4g128.safetensors`). En decode
-  usa `gemv_q4`; en prefill descuantiza por franjas (`DEQ_MAX = 136M` elementos, 259 MiB en 7B) + cuBLAS bf16.
-  Coste medido: +0,061 nats/token (perplejidad ×1,063).
+- **Pesos int4 (`py/quantize_q4.py`) y streaming por capa (`--vram-layers=N`):** asimétrico por grupos de 128, RTN
+  (`raycull_q4g128.safetensors`). En decode usa `gemv_q4`; en prefill descuantiza por franjas (`DEQ_MAX = 136M`
+  elementos, 259 MiB en 7B) + cuBLAS bf16. Coste medido: +0,061 nats/token (perplejidad ×1,063). Con `--vram-layers=N`,
+  las capas `0..N` residen en VRAM y `N..nl` viven en RAM pinned (`HostLayerW`), transmitiéndose de forma asíncrona
+  mediante doble búfer (`WeightStage`, 2 ranuras VRAM + stream DMA dedicado con eventos fork/join **100 % capturable
+  en CUDA Graph**; cero overhead cuando se omite). Medido en 7B Q4 (`--vram-layers=14`): `-1,50 GiB` VRAM, paridad
+  exacta bit a bit (`24/24`), prefill `99,5 %` (`2006 tok/s`) y decode `10,6–12,8 tok/s` (~20 GB/s PCIe H2D).
 - **Memoria a 1M (7B, tesela v4):** el arena pinned ocupa **13,34 GiB** totales (`12,47 GiB` de teselas + `0,88 GiB`
   de estadísticas `kst`, 122 B/token/unidad), más ~1,01 GiB del embedding en RAM paginable. Cabe con holgura bajo el
   límite de ~30 GB de memoria bloqueada del driver WDDM.
@@ -135,6 +139,10 @@ ev_join (side → stream principal) antes de step_finish                        
 - **Índice jerárquico por sectores (`results/hito_sectores_tickets.md`):** `--sector-size=64 --sector-topk=512` con modo
   híbrido `--ticket-index=d32` sobre `--index=d16` empata **`22/32`** (`11/16` a 512K + `11/16` a 1M), acelera el decode
   a 1M a **`52,5 tok/s` (`+32,2 %`)**, recorta 91 s de prefill (`785 s`) y reduce el índice a `1,50 GiB` (`6,56 GiB` VRAM decode).
+- **Generalización `G ∈ {4..8}`, contexto 2M y `--vram-layers=N`:** despacho AVX2 genérico y 14 cubins (`0.5B`, `7B`,
+  `Llama-3.1-8B G=4`, `Qwen2.5-14B G=5`), direccionamiento de 64 bits verificado en vivo a **2,097,152 tokens (`36,0 tok/s`)**,
+  streaming de pesos con doble búfer compatible con CUDA Graph (`-1,50 GiB` VRAM y paridad bit a bit en 7B Q4),
+  auto-sizing `NKV = 8` en `py/bigindex.py`, y suite de **14 tests CPU + 8 tests GPU** con 0 warnings.
 - **Pendiente (E6):** varios flujos en paralelo (micro-lotes) para amortizar la lectura de pesos.
 
 ## 5. Riesgos y límites conocidos
